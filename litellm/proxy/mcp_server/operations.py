@@ -2531,36 +2531,17 @@ async def _execute_mcp_tool(
             arguments = hook_result["arguments"]
 
         verbose_logger.debug("Executing local registry tool: %s", name)
-        # The credential rides ContextVars because the tool function has its
-        # headers baked into the closure at registration time.
-        auth_header_value, openapi_forwarded_headers, upstream_credential = resolve_openapi_tool_auth(
+        response = await _execute_openapi_local_tool(
+            tool_name=name,
+            arguments=arguments,
+            wire_compat=wire_compat,
             mcp_server=mcp_server,
             mcp_auth_header=mcp_auth_header,
             mcp_server_auth_headers=mcp_server_auth_headers,
-            raw_headers=raw_headers,
-            user_api_key_auth=user_api_key_auth,
-        )
-        (
-            resolved_auth_headers,
-            forwarded_headers,
-        ) = await global_mcp_server_manager.resolve_openapi_upstream_auth(
-            mcp_server=mcp_server,
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
-            mcp_auth_header=upstream_credential,
             user_api_key_auth=user_api_key_auth,
-            forwarded_headers=openapi_forwarded_headers,
         )
-
-        _auth_token: Final = request_auth_header.set(auth_header_value)
-        _extra_token: Final = request_extra_headers.set(forwarded_headers)
-        _resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
-        try:
-            response = await _handle_local_mcp_tool(name, arguments, wire_compat)
-        finally:
-            request_auth_header.reset(_auth_token)
-            request_extra_headers.reset(_extra_token)
-            request_resolved_auth_headers.reset(_resolved_token)
 
     # Try managed MCP server tool (the name is bare; the prefix boundary was
     # already resolved above against this server's registered prefixes)
@@ -2684,8 +2665,25 @@ async def _execute_mcp_tool(
             )
             if "arguments" in hook_result:
                 arguments = hook_result["arguments"]  # pyright: ignore[reportAny]  # hook returns untyped args
-
-        response = await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+            response = (
+                await _execute_openapi_local_tool(
+                    tool_name=original_tool_name,
+                    arguments=arguments,
+                    wire_compat=wire_compat,
+                    mcp_server=prefix_server,
+                    mcp_auth_header=mcp_auth_header,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    user_api_key_auth=user_api_key_auth,
+                )
+                if prefix_server.spec_path
+                else await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
+            )
+        else:
+            response = await _handle_local_mcp_tool(  # rebind-ok: fallback local tool dispatch arm
+                original_tool_name, arguments, wire_compat
+            )
 
     converted: Final = to_call_tool_result(response, wire_compat)
     if isinstance(converted, InputRequiredResult):
@@ -2698,6 +2696,48 @@ async def _execute_mcp_tool(
         request_data=kwargs,
         server_guardrails=call_guardrails,
     )
+
+
+async def _execute_openapi_local_tool(
+    *,
+    tool_name: str,
+    arguments: dict[str, object],  # mutable-ok: forwards tool call args to local handler
+    wire_compat: WireCompat,
+    mcp_server: MCPServer,
+    mcp_auth_header: str | None,
+    mcp_server_auth_headers: dict[str, dict[str, str]] | None,  # mutable-ok: OpenAPI auth
+    oauth2_headers: dict[str, str] | None,  # mutable-ok: OpenAPI auth
+    raw_headers: dict[str, str] | None,  # mutable-ok: OpenAPI auth
+    user_api_key_auth: UserAPIKeyAuth | None,
+) -> CallToolResult:
+    auth_header_value, openapi_forwarded_headers, upstream_credential = resolve_openapi_tool_auth(
+        mcp_server=mcp_server,
+        mcp_auth_header=mcp_auth_header,
+        mcp_server_auth_headers=mcp_server_auth_headers,
+        raw_headers=raw_headers,
+        user_api_key_auth=user_api_key_auth,
+    )
+    (
+        resolved_auth_headers,
+        forwarded_headers,
+    ) = await global_mcp_server_manager.resolve_openapi_upstream_auth(
+        mcp_server=mcp_server,
+        oauth2_headers=oauth2_headers,
+        raw_headers=raw_headers,
+        mcp_auth_header=upstream_credential,
+        user_api_key_auth=user_api_key_auth,
+        forwarded_headers=openapi_forwarded_headers,
+        authorization=auth_header_value,
+    )
+    _auth_token: Final = request_auth_header.set(auth_header_value)
+    _extra_token: Final = request_extra_headers.set(forwarded_headers)
+    _resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
+    try:
+        return await _handle_local_mcp_tool(tool_name, arguments, wire_compat)
+    finally:
+        request_auth_header.reset(_auth_token)
+        request_extra_headers.reset(_extra_token)
+        request_resolved_auth_headers.reset(_resolved_token)
 
 
 class _CarriesData(Protocol):
