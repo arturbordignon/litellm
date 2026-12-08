@@ -1193,7 +1193,8 @@ def _proxy_file_credential_key(value: object, depth: int = 0) -> str | None:
         return None
     if isinstance(value, list):
         for item in _LIST_ENTRIES.validate_python(value):
-            found = _proxy_file_credential_key(item, depth + 1)
+            decoded_item = _coerce_metadata_to_dict(item) if isinstance(item, str) else None
+            found = _proxy_file_credential_key(item if decoded_item is None else decoded_item, depth + 1)
             if found is not None:
                 return found
     elif isinstance(value, Mapping):
@@ -1209,8 +1210,17 @@ def _proxy_file_credential_key(value: object, depth: int = 0) -> str | None:
 def _reject_proxy_file_credential_sources(request_body: Mapping[str, object]) -> None:
     if litellm.vertex_file_credential_source_config_only is False:
         return
-    credential_key: Final = _proxy_file_credential_key(
-        {key: value for key, value in request_body.items() if key not in _CONVERSATION_KEYS}
+    scan_targets: Final[tuple[Mapping[str, object], ...]] = (
+        {key: value for key, value in request_body.items() if key not in _CONVERSATION_KEYS},
+        *(
+            extract_nested_form_metadata(form_data=dict(request_body), prefix=f"{metadata_key}[")
+            for metadata_key in ("metadata", "litellm_metadata")
+            if any(isinstance(key, str) and key.startswith(f"{metadata_key}[") for key in request_body)
+        ),
+    )
+    credential_key: Final = next(
+        (key for target in scan_targets if (key := _proxy_file_credential_key(target)) is not None),
+        None,
     )
     if credential_key is not None:
         raise ValueError(

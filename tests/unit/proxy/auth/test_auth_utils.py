@@ -7426,3 +7426,18 @@ def test_content_and_other_credentials_are_answered_as_before(
     body: Mapping[str, object], route: str, opted_in: bool
 ) -> None:
     assert _body_check(body, route=route, opted_in=opted_in) is True
+
+
+def test_is_request_body_safe_rejects_stringified_list_entry_and_bracket_metadata_file_credential() -> None:
+    import json
+
+    inline_file_cred = {
+        "type": "external_account",
+        "credential_source": {"file": "/etc/passwd"},
+    }
+    stringified_entry = json.dumps({"litellm_params": {"vertex_credentials": inline_file_cred}})
+    with pytest.raises(ValueError, match="vertex_credentials"):
+        is_request_body_safe(request_body={"search_tools": [stringified_entry]}, general_settings={"allow_client_side_credentials": True}, llm_router=None, model="vertex_ai/gemini-2.5-flash")
+
+    with pytest.raises(ValueError, match="vertex_credentials"):
+        is_request_body_safe(request_body={"metadata[vertex_credentials]": inline_file_cred}, general_settings={"allow_client_side_credentials": True}, llm_router=None, model="vertex_ai/gemini-2.5-flash")
