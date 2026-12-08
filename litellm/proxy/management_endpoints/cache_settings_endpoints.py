@@ -32,6 +32,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.repositories.table_repositories import CacheConfigRepository
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints import (
     CACHE_SETTINGS_FIELDS,
@@ -562,7 +563,9 @@ async def test_cache_connection(
             )
 
         # Create temporary cache instance
-        temp_cache: Final = Cache(**cache_settings)
+        temp_cache: Final = Cache(
+            **{name: value for name, value in cache_settings.items() if name != EXACT_CACHE_SCOPE_PARAM}
+        )
 
         # Use the cache's test_connection method
         result: Final = await temp_cache.cache.test_connection()
@@ -633,6 +636,11 @@ async def update_cache_settings(
         # Preserve stored secrets behind any redacted or omitted credential, then
         # resolve the url-vs-discrete-fields precedence.
         cache_settings: Final = _resolve_cache_url_precedence(_merge_over_saved(request.cache_settings, saved_settings))
+        if EXACT_CACHE_SCOPE_PARAM in cache_settings:
+            try:
+                ExactCacheScope(cache_settings[EXACT_CACHE_SCOPE_PARAM])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid {EXACT_CACHE_SCOPE_PARAM}: {exc}") from exc
 
         # Encrypt sensitive fields (keep redis_type for storage)
         encrypted_settings: Final = proxy_config.encrypt_env_variables(environment_variables=cache_settings)

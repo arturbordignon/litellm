@@ -4,10 +4,10 @@ Unit tests for cache settings management endpoints
 
 import asyncio
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 
 import litellm
 from litellm.proxy._types import LitellmTableNames, LitellmUserRoles
@@ -21,7 +21,6 @@ from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _merge_over_saved,
     _overlay_environment,
     _parse_stored_settings,
-    _redact_credentials,
     _resolve_cache_url_precedence,
     get_cache_settings,
     test_cache_connection,
@@ -1011,6 +1010,38 @@ async def test_test_cache_connection_survives_saved_lookup_failure(monkeypatch):
 
     mock_cache_class.assert_called_once()
     assert result.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_test_cache_connection_keeps_exact_cache_scope_away_from_the_redis_client() -> None:
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=None)
+    proxy_config: Final = MagicMock()
+    proxy_config.decrypt_db_variables = MagicMock(side_effect=lambda variables_dict: dict(variables_dict))
+    redis_client_class: Final = MagicMock()
+    redis_client_class.return_value.test_connection = AsyncMock(return_value={"status": "success", "message": "ok"})
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.caching.caching.RedisCache", redis_client_class),
+    ):
+        result: Final = await test_cache_connection(
+            request=CacheTestRequest(
+                cache_settings={
+                    "type": "redis",
+                    "host": "redis.internal",
+                    "port": "6379",
+                    "exact_cache_scope": "shared",
+                }
+            ),
+            user_api_key_dict=_admin_auth(),
+        )
+
+    assert result.status == "success"
+    redis_client_class.assert_called_once()
+    assert redis_client_class.call_args.kwargs["host"] == "redis.internal"
+    assert "exact_cache_scope" not in redis_client_class.call_args.kwargs
 
 
 @pytest.mark.asyncio
