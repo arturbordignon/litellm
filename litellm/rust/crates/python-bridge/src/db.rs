@@ -134,9 +134,20 @@ pyo3::create_exception!(
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
 );
 
+pyo3::create_exception!(
+    _rust,
+    RustAmbiguousAuthSchema,
+    RustDatabaseFailure,
+    "The database schema for this authorization lookup must be explicit."
+);
+
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = RustDatabaseFailure::new_err(litellm_error::Report::new(&error).to_string());
+    let message = litellm_error::Report::new(&error).to_string();
+    let failure = match error {
+        litellm_db::Error::AmbiguousAuthSchema => RustAmbiguousAuthSchema::new_err(message),
+        _ => RustDatabaseFailure::new_err(message),
+    };
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;

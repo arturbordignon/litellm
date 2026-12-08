@@ -65,6 +65,8 @@ class RustDatabaseFailure(Exception):
     unavailable: bool
     requeue_safe: bool
 
+class RustAmbiguousAuthSchema(RustDatabaseFailure): ...
+
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
 def redis_breaker_states() -> list[str]: ...
@@ -2890,6 +2892,7 @@ __all__ = [
     "RustClickHouseSpendStorage",
     "RustDatabase",
     "RustDatabaseFailure",
+    "RustAmbiguousAuthSchema",
     "RustDenial",
     "RustDocumentFetchError",
     "RustEndUserRepository",

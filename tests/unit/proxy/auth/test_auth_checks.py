@@ -2905,3 +2905,27 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["end_user", "tag", "model_access_group"])
+async def test_an_ambiguous_schema_cannot_supply_empty_auth_limits(
+    policy: str, rust_auth_stores: RustAuthStores
+) -> None:
+    from litellm.proxy.auth import auth_checks
+    from litellm.rust_bridge._rust import RustAmbiguousAuthSchema
+
+    error: Final = RustAmbiguousAuthSchema("explicit schema required")
+    cache: Final = UserApiKeyCache()
+    prisma: Final = MagicMock(spec=PrismaClient)
+    with pytest.raises(RustAmbiguousAuthSchema) as rejected:
+        if policy == "end_user":
+            rust_auth_stores.end_user.error = error
+            await auth_checks.get_end_user_object("example", prisma, cache, token_end_user_max_budget=1)
+        elif policy == "tag":
+            rust_auth_stores.tag.seed("example", error)
+            await auth_checks.get_tag_objects_batch(("example",), prisma, cache)
+        else:
+            rust_auth_stores.model_access_group.error = error
+            await auth_checks.get_model_access_group_budgets_batch(("example",), prisma, cache)
+    assert rejected.value is error
