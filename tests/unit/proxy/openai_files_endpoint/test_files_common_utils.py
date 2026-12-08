@@ -1,3 +1,7 @@
+from litellm.types.utils import CredentialItem
+from litellm.proxy._types import LitellmUserRoles
+from typing import NoReturn
+from collections.abc import Mapping
 import json
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
@@ -1497,3 +1501,278 @@ def test_provider_file_id_spellings_unwraps_a_model_encoded_id_and_covers_the_st
 )
 def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respelling: str):
     assert "batch-out1" in provider_file_id_spellings(respelling)
+
+
+def _deployment(
+    model_name: str, model: str, model_info: Mapping[str, object] = MappingProxyType({}), **params: str
+) -> dict[str, object]:  # mutable-ok: Router takes dicts
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "api_key": f"{model_name}-key", **params},
+        "model_info": {"id": model_name, **model_info},
+    }
+
+
+_CLAUDE: Final = MappingProxyType(_deployment("claude-shared", "anthropic/claude-sonnet-4-5"))
+_GPT: Final = MappingProxyType(_deployment("gpt-4o", "openai/gpt-4o"))
+_GPT_ONLY: Final = UserAPIKeyAuth(api_key="k", user_id="u", models=["gpt-4o"])
+_CLAUDE_ONLY: Final = UserAPIKeyAuth(api_key="k", user_id="u", models=["claude-shared"])
+_VLLM: Final = MappingProxyType(
+    {
+        "model_name": "vllm-llama",
+        "litellm_params": {"model": "hosted_vllm/llama", "api_base": "http://vllm.internal/v1"},
+        "model_info": {"id": "vllm-llama"},
+    }
+)
+_REFUSED: Final = "403"
+
+
+class _FailingRegistry:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    def names(self, *args: object, **kwargs: object) -> object:
+        if kwargs.get("kind") == "ids":
+            raise RuntimeError("the deployments cannot be read")
+        return getattr(self._inner, "names")(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+def _undecidable_router() -> Router:
+    router: Final = Router(model_list=[dict(_CLAUDE), dict(_GPT)])
+    real_registry: Final = router.registry()
+    router.registry = lambda: _FailingRegistry(real_registry)  # type: ignore[method-assign]
+    return router
+
+
+@pytest.mark.parametrize(
+    "deployments, caller, provider, request_data, files_settings, general_settings, expected",
+    [
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {}, {}, {}, _REFUSED),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", team_id="t", team_models=["gpt-4o"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            _REFUSED,
+        ),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", team_id="t", team_models=["gpt-4o"], models=["all-team-models"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            _REFUSED,
+        ),
+        (
+            (
+                _deployment("claude-shared", "anthropic/claude-sonnet-4-5", {"access_groups": ["claude-group"]}),
+                _deployment("gpt-4o", "openai/gpt-4o", {"access_groups": ["gpt-group"]}),
+            ),
+            UserAPIKeyAuth(api_key="k", models=["gpt-group"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            _REFUSED,
+        ),
+        ((_CLAUDE, _GPT), UserAPIKeyAuth(api_key="k", models=["openai/*"]), "anthropic", {}, {}, {}, _REFUSED),
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {"api_key": "  "}, {}, {}, _REFUSED),
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {}, {"api_base": "https://files.example"}, {}, _REFUSED),
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {"litellm_credential_name": "base-only"}, {}, {}, _REFUSED),
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {"litellm_credential_name": "renamed"}, {}, {}, _REFUSED),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", models=["my-gpt"], aliases={"my-gpt": "gpt-4o"}),
+            "anthropic",
+            {},
+            {},
+            {},
+            _REFUSED,
+        ),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, models=["gpt-4o"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            _REFUSED,
+        ),
+        ((_CLAUDE, _GPT), _CLAUDE_ONLY, "hosted_vllm", {}, {}, {}, _REFUSED),
+        ((_CLAUDE, _GPT), _CLAUDE_ONLY, "litellm_proxy", {}, {}, {}, _REFUSED),
+        ((_GPT,), _GPT_ONLY, "anthropic", {}, {}, {}, {}),
+        ((_CLAUDE,), _GPT_ONLY, "anthropic", {"api_key": "caller-api-key"}, {}, {}, {"api_key": "caller-api-key"}),
+        ((_CLAUDE,), _GPT_ONLY, "anthropic", {}, {"api_key": "files-key"}, {}, {}),
+        (
+            (_CLAUDE,),
+            _GPT_ONLY,
+            "anthropic",
+            {"litellm_credential_name": "with-key"},
+            {},
+            {},
+            {"litellm_credential_name": "with-key"},
+        ),
+        (
+            (_CLAUDE,),
+            UserAPIKeyAuth(api_key="k", user_role=LitellmUserRoles.PROXY_ADMIN, models=["gpt-4o"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            {},
+        ),
+        (None, _GPT_ONLY, "anthropic", {}, {}, {}, {}),
+        ((_CLAUDE, _GPT), UserAPIKeyAuth(api_key="k", user_id="u"), "anthropic", {}, {}, {}, {}),
+        ((_CLAUDE, _GPT), UserAPIKeyAuth(api_key="k", models=["gpt-4o", "old-claude"]), "anthropic", {}, {}, {}, {}),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", models=["gpt-4o"], access_group_ids=["ag-claude"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            {},
+        ),
+        (
+            (_deployment("anthropic/*", "anthropic/*"), _GPT),
+            UserAPIKeyAuth(api_key="k", models=["anthropic/claude-unlisted-preview"]),
+            "anthropic",
+            {},
+            {},
+            {},
+            {},
+        ),
+        (
+            (_deployment("openai/*", "openai/*"), _CLAUDE),
+            UserAPIKeyAuth(api_key="k", models=["openai/gpt-*"]),
+            "openai",
+            {},
+            {},
+            {},
+            {},
+        ),
+        (
+            (_VLLM, _GPT),
+            UserAPIKeyAuth(api_key="k", models=["vllm-llama"]),
+            "hosted_vllm",
+            {},
+            {},
+            {},
+            {"api_base": "http://vllm.internal/v1"},
+        ),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(api_key="k", models=["my-claude"], aliases={"my-claude": "claude-shared"}),
+            "anthropic",
+            {},
+            {},
+            {},
+            {},
+        ),
+        (
+            (_CLAUDE, _GPT),
+            UserAPIKeyAuth(
+                api_key="k", team_id="t", models=["gpt-4o"], team_model_aliases={"team-claude": "claude-shared"}
+            ),
+            "anthropic",
+            {},
+            {},
+            {},
+            {},
+        ),
+        ((_CLAUDE, _GPT), _GPT_ONLY, "anthropic", {}, {}, {"apply_key_models_to_model_less_routes": False}, {}),
+        ("undecidable", _GPT_ONLY, "anthropic", {}, {}, {}, {}),
+    ],
+    ids=[
+        "key limited to another provider",
+        "team list limited, key unrestricted",
+        "all-team-models key, team list limited",
+        "access group of another provider",
+        "wildcard of another provider",
+        "blank api_key",
+        "files_settings with only an api_base",
+        "named credential with only an api_base",
+        "name that matches no stored credential",
+        "key alias to another provider",
+        "proxy_admin_view_only role",
+        "hosted_vllm reads the openai environment key",
+        "litellm_proxy reads the openai environment key",
+        "no deployment of the provider",
+        "caller brings its own key",
+        "files_settings with an api_key",
+        "named credential with an api_key",
+        "proxy admin",
+        "no router",
+        "unrestricted key",
+        "name that routes nowhere",
+        "key access_group_ids",
+        "concrete name behind a provider wildcard",
+        "wildcard entry against a provider wildcard",
+        "keyless hosted_vllm deployment the key reaches",
+        "key alias to the provider",
+        "team alias to the provider",
+        "apply_key_models_to_model_less_routes false",
+        "check that cannot decide",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_model_less_request_is_refused_only_when_no_model_list_entry_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    deployments: tuple[Mapping[str, object], ...] | str | None,
+    caller: UserAPIKeyAuth,
+    provider: str,
+    request_data: Mapping[str, object],
+    files_settings: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    expected: Mapping[str, object] | str,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(general_settings))
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="with-key", credential_values={"api_key": "stored-api-key"}, credential_info={}
+            ),
+            CredentialItem(
+                credential_name="base-only", credential_values={"api_base": "https://x.example"}, credential_info={}
+            ),
+        ],
+    )
+    router: Final = (
+        _undecidable_router()
+        if deployments == "undecidable"
+        else None
+        if deployments is None
+        else Router(model_list=[dict(deployment) for deployment in deployments])
+    )
+    data: Final[dict[str, object]] = dict(request_data)  # mutable-ok: the helper merges credentials in place
+
+    async def apply() -> None:
+        await apply_team_provider_credentials(
+            data=data,
+            llm_router=router,
+            user_api_key_dict=caller,
+            custom_llm_provider=provider,
+            files_settings=files_settings,
+        )
+
+    if expected == _REFUSED:
+        with pytest.raises(HTTPException) as refused:
+            await apply()
+        assert (refused.value.status_code, refused.value.detail) == (
+            403,
+            {
+                "error": f"No {provider} deployment is authorized for your key or team, and no credentials "
+                "were supplied with the request."
+            },
+        )
+        return
+    await apply()
+    assert {key: value for key, value in data.items() if key != "api_key" or key in expected} == expected

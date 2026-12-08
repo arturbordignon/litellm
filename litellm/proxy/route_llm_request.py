@@ -162,6 +162,27 @@ def _is_a2a_agent_model(model_name: object) -> bool:
     return isinstance(model_name, str) and model_name.startswith("a2a/")
 
 
+def _require_environment_provider_access(
+    request: Mapping[str, object], llm_router: LitellmRouter, user_api_key_dict: UserAPIKeyAuth, provider: object
+) -> None:
+    from litellm.proxy.openai_files_endpoints.common_utils import raise_if_provider_access_denied
+
+    if isinstance(provider, str) and provider != litellm.LlmProviders.LITELLM_PROXY.value:
+        raise_if_provider_access_denied(request, llm_router, user_api_key_dict, provider)
+
+
+def _require_provider_access_when_model_less(
+    data: Mapping[str, object],
+    llm_router: LitellmRouter,
+    user_api_key_dict: UserAPIKeyAuth | None,
+    default_provider: str = litellm.LlmProviders.OPENAI.value,
+) -> None:
+    if user_api_key_dict is not None and not data.get("model"):
+        _require_environment_provider_access(
+            data, llm_router, user_api_key_dict, data.get("custom_llm_provider") or default_provider
+        )
+
+
 def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object, team_id: str | None) -> None:
     if not isinstance(model_name, str) or not model_name:
         return
@@ -1125,6 +1146,11 @@ async def _route_request_single_attempt(
                     # If we can't get deployment creds, continue without them
                     pass
 
+            _require_provider_access_when_model_less(
+                data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
+                llm_router,
+                user_api_key_dict,
+            )
             return direct_litellm_endpoint()(**direct_litellm_kwargs())
         # Skip model-based routing for container operations
         if route_type in [
@@ -1138,6 +1164,11 @@ async def _route_request_single_attempt(
             "adelete_container_file",
             "aretrieve_container_file_content",
         ]:
+            _require_provider_access_when_model_less(
+                data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
+                llm_router,
+                user_api_key_dict,
+            )
             return _named_endpoint(llm_router, route_type)(**data)
         # Interactions API: create with agent, get/delete/cancel don't need model routing
         if route_type in [
@@ -1193,6 +1224,14 @@ async def _route_request_single_attempt(
             "aingest",
         ] and (data.get("model") is None or data.get("model") == ""):
             # These endpoints don't need a model, use custom_llm_provider directly
+            _require_provider_access_when_model_less(
+                data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
+                llm_router,
+                user_api_key_dict,
+                litellm.LlmProviders.ANTHROPIC.value
+                if route_type in ("acreate_skill", "alist_skills", "aget_skill", "adelete_skill")
+                else litellm.LlmProviders.OPENAI.value,
+            )
             return direct_litellm_endpoint()(**direct_litellm_kwargs())
 
         if "model" not in data:
