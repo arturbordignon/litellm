@@ -1257,17 +1257,10 @@ def _model_lists_reach_no_provider_deployment(
     return any(not any(map(may_reach, (*model_list, *team_aliases))) for model_list in lists)
 
 
-_CREDENTIAL_FIELDS: Final = frozenset(
+_REQUEST_SECRET_FIELDS: Final = frozenset(
     {
         "api_key",
         "anthropic_identity_token",
-        "anthropic_identity_token_file",
-        "anthropic_issuer_signing_key_ref",
-        "anthropic_keycloak_client_secret_ref",
-        "aws_access_key_id",
-        "aws_batch_role_arn",
-        "aws_profile_name",
-        "aws_role_name",
         "aws_secret_access_key",
         "aws_session_token",
         "aws_web_identity_token",
@@ -1275,23 +1268,39 @@ _CREDENTIAL_FIELDS: Final = frozenset(
         "azure_password",
         "client_secret",
         "github_copilot_app_private_key",
-        "github_copilot_app_private_key_ref",
-        "openai_identity_provider_id",
-        "openai_identity_token_file",
-        "openai_service_account_id",
-        "s3_access_key_id",
         "s3_secret_access_key",
         "vertex_credentials",
         "vertex_ai_credentials",
     }
 )
 
+_CREDENTIAL_FIELDS: Final = _REQUEST_SECRET_FIELDS | frozenset(
+    {
+        "anthropic_identity_token_file",
+        "anthropic_issuer_signing_key_ref",
+        "anthropic_keycloak_client_secret_ref",
+        "aws_access_key_id",
+        "aws_batch_role_arn",
+        "aws_profile_name",
+        "aws_role_name",
+        "github_copilot_app_private_key_ref",
+        "openai_identity_provider_id",
+        "openai_identity_token_file",
+        "openai_service_account_id",
+        "s3_access_key_id",
+    }
+)
 
-def carries_credential_field(params: Mapping[str, object]) -> bool:
+
+def _has_non_empty_field(params: Mapping[str, object], fields: frozenset[str]) -> bool:
     return any(
         value is not None and not (isinstance(value, str) and not value.strip())
-        for value in map(params.get, _CREDENTIAL_FIELDS)
+        for value in map(params.get, fields)
     )
+
+
+def carries_credential_field(params: Mapping[str, object]) -> bool:
+    return _has_non_empty_field(params, _CREDENTIAL_FIELDS)
 
 
 def _named_credential_carries_credential_field(data: Mapping[str, object]) -> bool:
@@ -1314,9 +1323,9 @@ def raise_if_provider_access_denied(
 
     if general_settings.get("apply_key_models_to_model_less_routes", True) is False or llm_router is None:  # pyright: ignore[reportUnknownMemberType]  # untyped settings
         return
-    has_request_credentials: Final = (
-        carries_credential_field(data) or _named_credential_carries_credential_field(data)
-    )
+    has_request_credentials: Final = _has_non_empty_field(
+        data, _REQUEST_SECRET_FIELDS
+    ) or _named_credential_carries_credential_field(data)
     if has_request_credentials or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
     from fastapi import HTTPException
