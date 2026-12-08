@@ -3,6 +3,7 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use litellm_auth::InputSource;
 use litellm_inference_ocr::{
     OcrRoute,
     types::{LiteLLMOcrRequest, OcrConnectionInputs, OcrDocumentInput},
@@ -34,6 +35,7 @@ pub(crate) async fn create<H: Host>(Checked { call, body }: Checked<H, Inference
             &call.headers,
             upload,
             body,
+            call.gateway.ocr_body_fields_as_request,
         ))
     })
     .await
@@ -44,6 +46,7 @@ struct OcrAttempt<'a> {
     upload: Option<Upload>,
     document: Value,
     options: Map<String, Value>,
+    body_fields_as_request: bool,
 }
 
 impl<'a> OcrAttempt<'a> {
@@ -52,6 +55,7 @@ impl<'a> OcrAttempt<'a> {
         headers: &HeaderMap,
         upload: Option<Upload>,
         body: Map<String, Value>,
+        body_fields_as_request: bool,
     ) -> Self {
         let header_format = headers
             .get("x-req-format")
@@ -77,6 +81,7 @@ impl<'a> OcrAttempt<'a> {
             upload,
             document,
             options,
+            body_fields_as_request,
         }
     }
 }
@@ -123,6 +128,15 @@ impl RouteAttempt for OcrAttempt<'_> {
             },
             None => decode_request_value::<OcrDocument>(self.document.clone(), "document")?.into(),
         };
+        let input_sources = self
+            .options
+            .keys()
+            .filter(|name| {
+                self.body_fields_as_request
+                    && !matches!(name.as_str(), "api_key" | "api_base" | "extra_headers")
+            })
+            .map(|name| (name.clone(), InputSource::Request))
+            .collect();
         let call = LiteLLMOcrRequest::from_inputs(
             deployment.params.model.clone(),
             document,
@@ -137,6 +151,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                     <Self as Endpoint>::is_streaming(&self.options),
                     None,
                 ),
+                input_sources,
                 ..Default::default()
             },
         )?;
