@@ -2059,10 +2059,17 @@ async def test_jwt_customer_budget_rate_limits_reach_enforcement(
     ],
 )
 async def test_customer_headers_follow_authenticated_policy(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores,
-    jwt_proxy: Callable[[LiteLLM_JWTAuth], None], path: str, with_headers: bool, credential: str,
-    global_required: list[str], team_required: list[str] | None, key_required: list[str] | None,
-    partial_headers: list[tuple[bytes, bytes]], missing: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    jwt_proxy: Callable[[LiteLLM_JWTAuth], None],
+    path: str,
+    with_headers: bool,
+    credential: str,
+    global_required: list[str],
+    team_required: list[str] | None,
+    key_required: list[str] | None,
+    partial_headers: list[tuple[bytes, bytes]],
+    missing: str | None,
 ) -> None:
     from litellm.proxy._types import hash_token
 
@@ -2071,18 +2078,24 @@ async def test_customer_headers_follow_authenticated_policy(
     key: Final = "sk-required-customer-headers"
     key_hash: Final = hash_token(key)
     rust_auth_stores.key.rows[key_hash] = {
-        "token": key_hash, "team_id": "header-team", "metadata": {"required_customer_headers": key_required},
+        "token": key_hash,
+        "team_id": "header-team",
+        "metadata": {"required_customer_headers": key_required},
     }
     rust_auth_stores.team.rows["header-team"] = {
-        "team_id": "header-team", "metadata": {"required_customer_headers": team_required},
+        "team_id": "header-team",
+        "metadata": {"required_customer_headers": team_required},
     }
     rust_auth_stores.jwt_key_mapping.mappings.append(JwtMapping("sub", "header-client", key_hash))
     monkeypatch.delenv("JWT_ISSUER", raising=False)
     monkeypatch.delenv("JWT_AUDIENCE", raising=False)
     for name, value in {
-        "prisma_client": prisma_with_empty_config(), "premium_user": True,
-        "user_api_key_cache": UserApiKeyCache(), "master_key": "header-policy-master",
-        "user_custom_auth": None, "llm_router": None,
+        "prisma_client": prisma_with_empty_config(),
+        "premium_user": True,
+        "user_api_key_cache": UserApiKeyCache(),
+        "master_key": "header-policy-master",
+        "user_custom_auth": None,
+        "llm_router": None,
         "general_settings": {
             "enable_jwt_auth": credential.startswith("jwt"),
             "enable_oauth2_auth": credential == "introspection",
@@ -2094,21 +2107,33 @@ async def test_customer_headers_follow_authenticated_policy(
         },
     }.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
-    jwt_proxy(LiteLLM_JWTAuth(
-        virtual_key_claim_field="sub", team_id_jwt_field="cid", admin_jwt_scope="proxy-admin",
-        admin_allowed_routes=["llm_api_routes", "info_routes"],
-    ))
+    jwt_proxy(
+        LiteLLM_JWTAuth(
+            virtual_key_claim_field="sub",
+            team_id_jwt_field="cid",
+            admin_jwt_scope="proxy-admin",
+            admin_allowed_routes=["llm_api_routes", "info_routes"],
+        )
+    )
     bearer: Final = {
-        "key": key, "jwt-key": _signed_jwt({"sub": "header-client"}),
+        "key": key,
+        "jwt-key": _signed_jwt({"sub": "header-client"}),
         "jwt-team": _signed_jwt({"cid": "header-team"}),
         "jwt-admin": _signed_jwt({"scope": "proxy-admin"}),
-        "introspection": "opaque-token", "proxy": "opaque-token",
+        "introspection": "opaque-token",
+        "proxy": "opaque-token",
     }[credential]
     headers: Final = [(b"x-tenant-id", b"tenant"), (b"x-user-id", b"member")] if with_headers else partial_headers
-    request: Final = Request({
-        "type": "http", "method": "POST", "path": path, "query_string": b"", "client": ("127.0.0.1", 12345),
-        "headers": [(b"x-auth-team", b"header-team"), *headers],
-    })
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "client": ("127.0.0.1", 12345),
+            "headers": [(b"x-auth-team", b"header-team"), *headers],
+        }
+    )
     request._body = b'{"model":"test-model","metadata":{"required_customer_headers":[]}}'
     monkeypatch.setenv("OAUTH_TOKEN_INFO_ENDPOINT", "https://identity.test/token-info")
     async with httpx.AsyncClient(
@@ -2118,7 +2143,8 @@ async def test_customer_headers_follow_authenticated_policy(
         if with_headers or missing is None:
             auth: Final = await user_api_key_auth(request=request, api_key=f"Bearer {bearer}")
             assert (auth.team_id, auth.customer_hierarchy) == (
-                None if credential == "jwt-admin" else "header-team", None,
+                None if credential == "jwt-admin" else "header-team",
+                None,
             )
             if credential == "introspection":
                 assert auth.api_key == hash_token(bearer)
@@ -11675,8 +11701,15 @@ async def test_managed_actor_cannot_access_provider_resource_routes(monkeypatch,
     ],
 )
 async def test_managed_agent_cannot_bypass_grants_with_server_default(
-    monkeypatch, rust_auth_stores: RustAuthStores, requested, route, settings, cli_model,
-    grant_default, body, allows_api_base,
+    monkeypatch,
+    rust_auth_stores: RustAuthStores,
+    requested,
+    route,
+    settings,
+    cli_model,
+    grant_default,
+    body,
+    allows_api_base,
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
@@ -11702,17 +11735,20 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
     database = prisma_with_empty_config()
     database.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=policy)
     rust_auth_stores.team.rows["agent-team"] = {"team_id": "agent-team", "models": ["test-model", "forbidden-model"]}
-    router: Final = litellm.Router(model_list=[
-        {
-            "model_name": f"private-{name}",
-            "model_info": {"team_id": "agent-team", "team_public_model_name": name},
-            "litellm_params": {
-                "model": "openai/test-model", "api_key": "unused",
-                "configurable_clientside_auth_params": ["api_base"] if allows_api_base else [],
-            },
-        }
-        for name in ("test-model", "forbidden-model")
-    ])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"private-{name}",
+                "model_info": {"team_id": "agent-team", "team_public_model_name": name},
+                "litellm_params": {
+                    "model": "openai/test-model",
+                    "api_key": "unused",
+                    "configurable_clientside_auth_params": ["api_base"] if allows_api_base else [],
+                },
+            }
+            for name in ("test-model", "forbidden-model")
+        ]
+    )
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": database,
@@ -11738,10 +11774,7 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
         new_callable=AsyncMock,
     ) as reserve:
         reserve.return_value = None
-        assert (
-            await _authorize_authenticated_request(auth, request, data, route, "persisted-key")
-            is None
-        )
+        assert await _authorize_authenticated_request(auth, request, data, route, "persisted-key") is None
     reserve.assert_awaited_once()
     assert reserve.call_args.kwargs["request_body"]["model"] == "forbidden-model"
 
@@ -12914,7 +12947,9 @@ async def test_preflight_logging_drops_unsafe_or_unparsable_bodies(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/configured-passthrough/infer"])
+@pytest.mark.parametrize(
+    "route", ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/configured-passthrough/infer"]
+)
 @pytest.mark.parametrize("with_required_header", [False, True])
 async def test_a_request_missing_a_required_customer_header_registers_no_customer(
     monkeypatch: pytest.MonkeyPatch, route: str, with_required_header: bool
@@ -12944,7 +12979,10 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
             "method": "POST",
             "path": route,
             "query_string": b"",
-            "headers": [(b"x-tenant-id", b"new-customer"), *([(b"x-user-id", b"member")] if with_required_header else [])],
+            "headers": [
+                (b"x-tenant-id", b"new-customer"),
+                *([(b"x-user-id", b"member")] if with_required_header else []),
+            ],
         }
     )
     if route == "/configured-passthrough/infer":
@@ -12954,7 +12992,10 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     auth: Final = UserAPIKeyAuth(token="sk-test-master", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     if with_required_header:
-        assert await _authorize_authenticated_request(auth, request, {"model": "test-model"}, route, "sk-test-master") is None
+        assert (
+            await _authorize_authenticated_request(auth, request, {"model": "test-model"}, route, "sk-test-master")
+            is None
+        )
         assert tuple(database.litellm_customerorganizationtable.rows) == ("new-customer",)
         return
     with pytest.raises(ProxyException) as rejected:
@@ -12962,3 +13003,197 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     assert rejected.value.code == "403"
     assert "Missing required customer header X-User-ID" in rejected.value.message
     assert tuple(database.litellm_customerorganizationtable.rows) == ()
+
+
+async def _oauth2_proxy_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: BaseException | None = None,
+    email_row: LiteLLM_UserTable | None = None,
+    database_connected: bool = True,
+    settings: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[UserAPIKeyAuth, list[str]]:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+    from litellm.rust_bridge._rust import RustUserRepository
+    from tests.unit.proxy.rust_auth_stores import FakeUserStore
+
+    lookups: Final[list[str]] = []
+    pending_errors: Final = [lookup_error] if lookup_error is not None else []
+
+    class _UserStore(FakeUserStore):
+        async def resolve(
+            self,
+            user_id: str,
+            *,
+            sso_user_id: str | None = None,
+            user_email: str | None = None,
+            email_verified: bool | None = None,
+            links_any_user: bool = False,
+            use_writer: bool = False,
+        ) -> str | None:
+            lookups.append(user_id)
+            if pending_errors:
+                raise pending_errors.pop()
+            if user_row is None:
+                return None
+            return user_row.model_dump_json()
+
+    user_store: Final = _UserStore()
+    other_stores: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database,
+        "repository",
+        lambda kind: user_store if kind is RustUserRepository else other_stores(kind),
+    )
+
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_usertable.find_first = AsyncMock(return_value=email_row)
+    prisma.db.litellm_usertable.create = AsyncMock(return_value=None)
+    proxy_attrs: Final = _proxy_attrs_for_db_lookup()
+    proxy_attrs["proxy_logging_obj"].service_logging_obj.async_service_success_hook = AsyncMock()
+    for name, value in proxy_attrs.items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    monkeypatch.setattr(_proxy_server_mod, "prisma_client", prisma if database_connected else None)
+    monkeypatch.setattr(
+        _proxy_server_mod,
+        "general_settings",
+        {
+            "enable_oauth2_proxy_auth": True,
+            "trusted_proxy_ranges": ["10.0.0.0/24"],
+            "oauth2_config_mappings": {"user_id": "X-User", "user_email": "X-Email"},
+            **settings,
+        },
+    )
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            "client": ("10.0.0.8", 12345),
+        }
+    )
+    request._url = URL(url="/v1/models")
+    result: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key="",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+    prisma.db.litellm_usertable.find_first.assert_not_awaited()
+    prisma.db.litellm_usertable.create.assert_not_called()
+    return result, lookups
+
+
+def _oauth2_user_row(user_id: str, role: LitellmUserRoles | str | None) -> LiteLLM_UserTable:
+    role_value: Final = role.value if isinstance(role, LitellmUserRoles) else role
+    return LiteLLM_UserTable(user_id=user_id, user_email="shared@x.io", user_role=role_value)
+
+
+def _signed_in(user_id: str) -> Mapping[str, str]:
+    return {"X-User": user_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "user_row", "lookup_error", "database_connected", "settings", "expected_role", "looked_up"),
+    [
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, role, True)
+            for role in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+        ),
+        (_signed_in("u-null"), _oauth2_user_row("u-null", None), None, True, {}, LitellmUserRoles.INTERNAL_USER, True),
+        (_signed_in("u-empty-role"), _oauth2_user_row("u-empty-role", ""), None, True, {}, None, True),
+        (
+            _signed_in("u-unknown-role"),
+            _oauth2_user_row("u-unknown-role", "custom_unknown_role"),
+            None,
+            True,
+            {},
+            None,
+            True,
+        ),
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, None, True)
+            for role in LitellmUserRoles
+            if not role.is_internal_user_role
+        ),
+        (_signed_in("u-no-row"), None, None, True, {}, None, True),
+        (
+            _signed_in("u-db-down"),
+            _oauth2_user_row("u-db-down", LitellmUserRoles.INTERNAL_USER),
+            RuntimeError("db down"),
+            True,
+            {},
+            None,
+            True,
+        ),
+        (_signed_in("u-no-db"), None, None, False, {}, None, False),
+        (
+            {"X-Email": "shared@x.io"},
+            _oauth2_user_row("u-email", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-off"),
+            _oauth2_user_row("u-setting-off", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": False},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-on"),
+            _oauth2_user_row("u-setting-on", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": True},
+            LitellmUserRoles.INTERNAL_USER,
+            True,
+        ),
+    ],
+)
+async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: Exception | None,
+    database_connected: bool,
+    settings: Mapping[str, object],
+    expected_role: LitellmUserRoles | None,
+    looked_up: bool,
+) -> None:
+    result, lookups = await _oauth2_proxy_identity(
+        monkeypatch,
+        headers=headers,
+        user_row=user_row,
+        lookup_error=lookup_error,
+        email_row=user_row,
+        database_connected=database_connected,
+        settings=settings,
+    )
+
+    assert result == UserAPIKeyAuth(
+        user_id=headers.get("X-User"), user_email=headers.get("X-Email"), user_role=expected_role
+    )
+    assert len(lookups) == (1 if looked_up and database_connected else 0)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_oauth2_proxy_role_lookup_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await _oauth2_proxy_identity(
+            monkeypatch, headers=_signed_in("u-cancelled"), user_row=None, lookup_error=asyncio.CancelledError()
+        )
