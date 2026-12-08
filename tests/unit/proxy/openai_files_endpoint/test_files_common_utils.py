@@ -1,7 +1,6 @@
 from litellm.types.utils import CredentialItem
 from litellm.proxy._types import LitellmUserRoles
 from typing import NoReturn
-from collections.abc import Mapping
 import json
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
