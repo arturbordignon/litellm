@@ -6840,7 +6840,12 @@ class _InMemoryConfigPrisma:
 
 
 _ENVIRONMENT_ROW: Final = TypeAdapter(dict[str, str])
-_BLOCKED_AND_SAFE_ENVIRONMENT: Final = {"AWS_ENDPOINT_URL_S3": "http://OTHER_HOST", "SAFE_VAR": "ok"}
+_BLOCKED_AND_SAFE_ENVIRONMENT: Final = {
+    "AWS_ENDPOINT_URL_S3": "http://OTHER_HOST",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME": "http://OTHER_HOST",
+    "AWS_COST_EXPLORER_ENDPOINT": "http://OTHER_HOST",
+    "SAFE_VAR": "ok",
+}
 
 
 async def _evict_config_rows() -> None:

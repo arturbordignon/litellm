@@ -6788,6 +6788,7 @@ class ProxyConfig:
             "AWS_ENDPOINT_URL_S3",
             "AWS_ENDPOINT_URL_STS",
             "AWS_STS_ENDPOINT",
+            "AWS_COST_EXPLORER_ENDPOINT",
             "AWS_EC2_METADATA_SERVICE_ENDPOINT",
             "AWS_CONTAINER_CREDENTIALS_FULL_URI",
             _DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
@@ -6796,7 +6797,10 @@ class ProxyConfig:
 
     @classmethod
     def _is_blocked_db_env_key(cls, key: str) -> bool:
-        return key.upper() in cls._DB_BLOCKED_ENV_KEYS and not cls._DB_AWS_ENDPOINT_OVERRIDES_ALLOWED
+        if cls._DB_AWS_ENDPOINT_OVERRIDES_ALLOWED:
+            return False
+        normalized: Final = key.upper()
+        return normalized in cls._DB_BLOCKED_ENV_KEYS or normalized.startswith("AWS_ENDPOINT_URL_")
 
     def _load_environment_variables(self, config: dict):
         ## ENVIRONMENT VARIABLES
