@@ -400,31 +400,51 @@ _PAYLOAD_LIST: Final = TypeAdapter(list[object])
 
 def _carry_scan_changes(before: object, after: object, target: object) -> object:
     """Apply what a scan changed, from `before` to `after`, at the same place in `target`."""
-    if before == after:
-        return target
-    if target == before:
-        return after
-    if isinstance(before, Mapping) and isinstance(after, Mapping) and isinstance(target, Mapping):
-        old: Final = _PAYLOAD_MAPPING.validate_python(before)
-        new: Final = _PAYLOAD_MAPPING.validate_python(after)
-        current: Final = _PAYLOAD_MAPPING.validate_python(target)
-        kept: Final = {key: value for key, value in current.items() if key not in old or key in new}
-        changed: Final = {
-            key: _carry_scan_changes(old.get(key), value, current[key]) if key in current else value
-            for key, value in new.items()
-            if old.get(key) != value and (key in current or key not in old)
-        }
-        return {**kept, **changed}
-    if isinstance(before, list) and isinstance(after, list) and isinstance(target, list):
-        olds: Final = _PAYLOAD_LIST.validate_python(before)
-        news: Final = _PAYLOAD_LIST.validate_python(after)
-        currents: Final = _PAYLOAD_LIST.validate_python(target)
-        if len(olds) == len(news) == len(currents):
-            return [
-                _carry_scan_changes(old_item, new_item, current_item)
-                for old_item, new_item, current_item in zip(olds, news, currents, strict=True)
-            ]
-    return target  # pyright: ignore[reportUnknownVariableType]  # the failed list check leaves target as list[Unknown]
+    from collections import deque
+
+    root: Final[list[object]] = [target]  # mutable-ok: single-slot output cell for iterative merge
+    root_container: Final[object] = root
+    root_slot: Final[str | int] = 0
+    stack: Final = deque([(before, after, target, root_container, root_slot)])
+    while stack:
+        cur_before, cur_after, cur_target, container, slot = stack.pop()
+        if cur_before == cur_after:
+            value: object = cur_target
+        elif cur_target == cur_before:
+            value = cur_after
+        elif isinstance(cur_before, Mapping) and isinstance(cur_after, Mapping) and isinstance(cur_target, Mapping):
+            old = _PAYLOAD_MAPPING.validate_python(cur_before)
+            new = _PAYLOAD_MAPPING.validate_python(cur_after)
+            current = _PAYLOAD_MAPPING.validate_python(cur_target)
+            merged: dict[str, object] = {  # mutable-ok: populated by child worklist items
+                key: val for key, val in current.items() if key not in old or key in new
+            }
+            for key, new_val in new.items():
+                if old.get(key) != new_val and (key in current or key not in old):
+                    if key in current:
+                        stack.append((old.get(key), new_val, current[key], merged, key))
+                    else:
+                        merged[key] = new_val
+            value = merged
+        elif isinstance(cur_before, list) and isinstance(cur_after, list) and isinstance(cur_target, list):
+            olds = _PAYLOAD_LIST.validate_python(cur_before)
+            news = _PAYLOAD_LIST.validate_python(cur_after)
+            currents = _PAYLOAD_LIST.validate_python(cur_target)
+            if len(olds) == len(news) == len(currents):
+                updated_list: list[object] = list(currents)  # mutable-ok: populated by child worklist items
+                for idx, (old_item, new_item, current_item) in enumerate(zip(olds, news, currents, strict=True)):
+                    stack.append((old_item, new_item, current_item, updated_list, idx))
+                value = updated_list
+            else:
+                value = cur_target  # pyright: ignore[reportUnknownVariableType]  # the failed list check leaves cur_target as list[Unknown]
+        else:
+            value = cur_target
+        if isinstance(container, dict) and isinstance(slot, str):
+            container[slot] = value
+            continue
+        if isinstance(container, list) and isinstance(slot, int):
+            container[slot] = value
+    return root[0]
 
 
 def _carry_inlined_images(
