@@ -239,8 +239,8 @@ class RemoteMedia:
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def inline_every_remote_url(_media: RemoteMedia) -> bool:
-    return True
+def inline_every_remote_url(media: RemoteMedia) -> bool:
+    return media.part_type != "input_image"
 
 
 def inline_remote_image_urls(media: RemoteMedia) -> bool:
