@@ -18,6 +18,7 @@ from typing import Final
 
 from pydantic import JsonValue, TypeAdapter
 
+import litellm
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.llms.anthropic.common_utils import (
@@ -45,12 +46,17 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 # ``pre_call_hook`` directly with the sync name. Embedding, moderation,
 # audio, and transcription endpoints are deliberately excluded — text
 # guardrails on those paths are a separate scope.
-TEXT_CONTENT_CALL_TYPES: Final[frozenset[str]] = frozenset({"completion", "acompletion", "aresponses"})
+TEXT_CONTENT_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    {"completion", "acompletion", "aresponses", "responses", "acompact_responses", "anthropic_messages"}
+)
+_MESSAGES_SCOPE_CALL_TYPES: Final[frozenset[str]] = frozenset({"completion", "acompletion", "aresponses"})
 
 
 def is_text_content_call_type(call_type: str) -> bool:
     """Return True if ``call_type`` carries free-form text that text
-    guardrails should inspect (Chat Completions or Responses API)."""
+    guardrails should inspect (Chat Completions, Responses API, or Anthropic Messages)."""
+    if litellm.text_guardrail_scan_scope == "messages":
+        return call_type in _MESSAGES_SCOPE_CALL_TYPES
     return call_type in TEXT_CONTENT_CALL_TYPES
 
 
@@ -59,7 +65,7 @@ def is_text_content_call_type(call_type: str) -> bool:
 # :func:`build_inspection_messages` would lift into synthetic chat messages.
 #
 # Deny-list on purpose: ``TEXT_CONTENT_CALL_TYPES`` above omits conversational
-# call types (``anthropic_messages``, ``responses``, ``call_mcp_tool``), so a
+# call types (``call_mcp_tool``), so a
 # blocking guardrail gated on that allow-list would stop inspecting real chat
 # traffic. Testing this instead leaves an unrecognised call type inspected.
 NON_CONVERSATIONAL_CALL_TYPES: Final[frozenset[str]] = frozenset({"embedding", "aembedding"})
@@ -369,11 +375,13 @@ def _iter_inspection_messages(data: Mapping[str, object]) -> Iterator[object]:
 
 
 def iter_message_text(data: Mapping[str, object]) -> Iterator[str]:
-    """Yield every text fragment from ``messages`` AND ``input``.
+    """Yield every text fragment from ``system``, ``instructions``, ``messages``, AND ``input``.
 
     Walks every role (user, assistant, system, …) — guardrails inspect
     the entire conversation, not just user turns.
     """
+    yield from _iter_text_parts_in_content(data.get("system"))
+    yield from _iter_text_parts_in_content(data.get("instructions"))
     for message in _iter_inspection_messages(data):
         if not is_str_keyed_dict(message):
             continue

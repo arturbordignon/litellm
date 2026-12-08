@@ -97,9 +97,7 @@ async def test_aim_inspects_responses_api_input(user_api_key, monkeypatch):
             call_type="acompletion",
         )
 
-    assert sent_payload["messages"] == [
-        {"role": "user", "content": "responses-api content"}
-    ]
+    assert sent_payload["messages"] == [{"role": "user", "content": "responses-api content"}]
 
 
 @pytest.mark.asyncio
@@ -166,9 +164,7 @@ async def test_lakera_v2_inspects_responses_api_input(user_api_key, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_lakera_v2_responses_api_input_redacted_writeback(
-    user_api_key, monkeypatch
-):
+async def test_lakera_v2_responses_api_input_redacted_writeback(user_api_key, monkeypatch):
     """Greptile P1: when input arrives via Responses-API ``data["input"]``
     (string) and Lakera flags PII, the redacted content must be written
     back to ``data["input"]`` — the Responses-API backend reads from
@@ -214,11 +210,7 @@ async def test_aim_responses_api_input_anonymize_writeback(user_api_key, monkeyp
 
     aim_response_body = {
         "required_action": {"action_type": "anonymize_action"},
-        "redacted_chat": {
-            "all_redacted_messages": [
-                {"role": "user", "content": "[REDACTED] anonymised"}
-            ]
-        },
+        "redacted_chat": {"all_redacted_messages": [{"role": "user", "content": "[REDACTED] anonymised"}]},
     }
 
     async def capture(url, headers, json, **_kwargs):
@@ -391,9 +383,7 @@ async def test_lasso_inspects_responses_api_input(user_api_key, monkeypatch):
         seen_messages.append(messages)
         return data
 
-    with patch.object(
-        guard, "_handle_classification", side_effect=fake_handle_classification
-    ):
+    with patch.object(guard, "_handle_classification", side_effect=fake_handle_classification):
         await guard._run_lasso_guardrail(
             data={"input": "responses-api content"},
             cache=DualCache(),
@@ -599,9 +589,7 @@ async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_ap
         ("aresponses", {"input": "scan me"}),
     ],
 )
-async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(
-    user_api_key, call_type, data
-):
+async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(user_api_key, call_type, data):
     """The proxy ingress passes ``route_type`` straight through as
     ``call_type`` — ``acompletion`` for chat completions and
     ``aresponses`` for the Responses API. The hook must inspect text
@@ -744,9 +732,7 @@ async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_a
     fake_router = MagicMock()
     fake_router.amoderation = AsyncMock(side_effect=fake_amoderation)
 
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.llm_router", fake_router, raising=False
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", fake_router, raising=False)
 
     await guard.async_moderation_hook(
         data={
@@ -982,3 +968,84 @@ async def test_google_text_moderation_still_blocks_conversations(
 
     assert exc_info.value.status_code == 400
     assert guard.client.moderated_texts == ["stocks"]
+
+
+async def _text_hooks_inspected(
+    call_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, object] | None = None,
+) -> tuple[bool, bool]:
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    from litellm.proxy.hooks.azure_content_safety import PROXY_AzureContentSafety
+
+    monkeypatch.setattr("litellm.banned_keywords_list", ["forbidden"], raising=False)
+    payload: Final = (
+        dict(data)
+        if data is not None
+        else {"messages": [{"role": "user", "content": [{"type": "text", "text": "forbidden"}]}]}
+    )
+    try:
+        await ENTERPRISE_BannedKeywords().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+            cache=DualCache(),
+            data=payload,
+            call_type=call_type,
+        )
+    except HTTPException:
+        keyword_refused: Final = True
+    else:
+        keyword_refused = False
+    azure: Final = PROXY_AzureContentSafety.__new__(PROXY_AzureContentSafety)
+    azure.test_violation = AsyncMock()
+    await azure.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+        cache=DualCache(),
+        data=payload,
+        call_type=call_type,
+    )
+    return keyword_refused, azure.test_violation.await_count > 0
+
+
+@pytest.mark.asyncio
+async def test_text_guardrails_inspect_anthropic_system_and_responses_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", "request", raising=False)
+
+    system_result: Final = await _text_hooks_inspected(
+        "anthropic_messages",
+        monkeypatch,
+        data={"system": "forbidden", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    instructions_result: Final = await _text_hooks_inspected(
+        "acompact_responses",
+        monkeypatch,
+        data={"instructions": "forbidden", "input": "hello"},
+    )
+
+    assert system_result == (True, True)
+    assert instructions_result == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "scope", "inspected"),
+    [
+        ("anthropic_messages", "request", True),
+        ("responses", "request", True),
+        ("acompact_responses", "request", True),
+        ("acompletion", "request", True),
+        ("aembedding", "request", False),
+        ("anthropic_messages", "messages", False),
+        ("responses", "messages", False),
+        ("acompact_responses", "messages", False),
+        ("acompletion", "messages", True),
+        ("aresponses", "messages", True),
+    ],
+)
+async def test_text_guardrails_inspect_messages_on_each_text_route_for_the_scope(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, scope: str, inspected: bool
+) -> None:
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", scope, raising=False)
+
+    assert await _text_hooks_inspected(call_type, monkeypatch) == (inspected, inspected)
