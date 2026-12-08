@@ -1,3 +1,11 @@
+import base64
+from typing import Final, Literal, cast
+
+from httpx import Request, Response
+
+from litellm.litellm_core_utils.prompt_templates import image_handling
+from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_images
+
 """
 Tests for the pipeline executor.
 
@@ -1169,6 +1177,217 @@ async def test_pipeline_step_keeps_native_hook_when_opted_out(monkeypatch):
     assert outcome == "pass"
     assert guardrail.native_pre_call_ran is True
     assert "guardrail_to_apply" not in data
+
+
+class _RefusingImageGuardrail(CustomGuardrail):
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__(guardrail_name="refuses-image", default_on=True)
+        self.refusal: Final = refusal
+
+    async def async_inline_request_images(
+        self,
+        data: dict[str, object],  # mutable-ok: matches the inliner protocol
+        call_type: CallTypesLiteral,
+    ) -> None:
+        raise self.refusal
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: matches CustomGuardrail.apply_guardrail
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_run_step_reports_fail_when_the_image_download_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    refusal: Final = HTTPException(status_code=400, detail={"error": "image refused"})
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingImageGuardrail(refusal)])
+
+    outcome, _, _, original = await PipelineExecutor._run_step(
+        step=PipelineStep(guardrail="refuses-image", on_fail="next", on_pass="allow"),
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        metadata_key="metadata",
+    )
+
+    assert outcome == "fail"
+    assert original is refusal
+
+
+_IMAGE_URL: Final = "https://images.example.test/cat.png"
+_IMAGE_BYTES_URL: Final = "data:image/png;base64," + base64.b64encode(b"cat").decode()
+
+
+class _InliningGuardrail(CustomGuardrail):
+    """Reads a request through one download of each remote image, like the content filter does."""
+
+    def __init__(self, guardrail_name: str, scan_raw_request: bool) -> None:
+        super().__init__(guardrail_name=guardrail_name, default_on=True, scan_raw_request=scan_raw_request)
+
+    async def async_inline_request_images(
+        self,
+        data: dict[str, object],  # mutable-ok: matches the inliner protocol
+        call_type: CallTypesLiteral,
+    ) -> None:
+        data["messages"] = await async_inline_remote_images(data["messages"], "image_url")  # pyright: ignore[reportArgumentType]
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: matches CustomGuardrail.apply_guardrail
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+def _masked(content: object) -> object:
+    if isinstance(content, str):
+        return content.replace("John Smith", "[REDACTED]")
+    if isinstance(content, list):
+        return [
+            {**part, "text": _masked(part["text"])} if isinstance(part, dict) and part.get("type") == "text" else part
+            for part in content  # pyright: ignore[reportUnknownVariableType]
+        ]
+    return content
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str, drop_first_message: bool = False) -> None:
+        super().__init__(guardrail_name=guardrail_name, event_hook="pre_call", default_on=True)
+        self.drop_first_message: Final = drop_first_message
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],  # mutable-ok: matches CustomGuardrail.async_pre_call_hook
+        call_type: CallTypesLiteral,
+    ) -> dict[str, object]:  # mutable-ok: matches CustomGuardrail.async_pre_call_hook
+        messages: Final = cast(list[dict[str, object]], data["messages"])
+        kept: Final = messages[1:] if self.drop_first_message else messages
+        return {"messages": [{**message, "content": _masked(message["content"])} for message in kept]}
+
+
+def _remote_image_request() -> dict[str, list[dict[str, object]]]:
+    return {
+        "messages": [
+            {"role": "system", "content": "Hello John Smith"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _IMAGE_URL}}]},
+        ]
+    }
+
+
+def _remote_image_in_a_message_with_text_request() -> dict[str, list[dict[str, object]]]:
+    return {
+        "messages": [
+            {"role": "system", "content": "You are helpful"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "I am John Smith"},
+                    {"type": "image_url", "image_url": {"url": _IMAGE_URL}},
+                ],
+            },
+        ]
+    }
+
+
+def _serve_images_from_the_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    reads: Final[list[str]] = []
+
+    async def serve(_client: object, url: str, **_kwargs: object) -> Response:
+        reads.append(url)
+        return Response(200, content=b"cat", headers={"content-type": "image/png"}, request=Request("GET", url))
+
+    monkeypatch.setattr(image_handling, "async_safe_get", serve)
+    return reads
+
+
+async def _run_raw_request_pipeline(
+    monkeypatch: pytest.MonkeyPatch, masker: CustomGuardrail | None, request: dict[str, list[dict[str, object]]]
+) -> list[dict[str, object]]:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [*([masker] if masker else []), _InliningGuardrail("raw-filter", scan_raw_request=True)],
+    )
+    steps: Final = [PipelineStep(guardrail="raw-filter", on_fail="block", on_pass="allow")]
+    if masker is not None:
+        steps.insert(0, PipelineStep(guardrail="masker", on_fail="block", on_pass="next", pass_data=True))
+
+    result: Final = await PipelineExecutor.execute_steps(
+        steps=steps,
+        mode="pre_call",
+        data=request,
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="images",
+        raw_request_snapshot=request,
+    )
+
+    assert result.modified_data is not None
+    return result.modified_data["messages"]
+
+
+@pytest.mark.asyncio
+async def test_raw_request_step_leaves_the_downloaded_image_in_the_request_sent_to_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: Final = _serve_images_from_the_network(monkeypatch)
+    request: Final = _remote_image_request()
+
+    sent: Final = await _run_raw_request_pipeline(monkeypatch, None, request)
+
+    assert reads == [_IMAGE_URL]
+    assert sent[1]["content"][0]["image_url"] == {"url": _IMAGE_BYTES_URL}  # pyright: ignore[reportIndexIssue]
+    assert request["messages"][1]["content"][0]["image_url"] == {"url": _IMAGE_URL}  # pyright: ignore[reportIndexIssue]
+
+
+@pytest.mark.asyncio
+async def test_raw_request_step_keeps_an_earlier_step_rewrite_while_carrying_the_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve_images_from_the_network(monkeypatch)
+
+    sent: Final = await _run_raw_request_pipeline(monkeypatch, _MaskingGuardrail("masker"), _remote_image_request())
+
+    assert sent[0]["content"] == "Hello [REDACTED]"
+    assert sent[1]["content"][0]["image_url"] == {"url": _IMAGE_BYTES_URL}  # pyright: ignore[reportIndexIssue]
+
+
+@pytest.mark.asyncio
+async def test_raw_request_step_keeps_a_rewrite_of_the_message_that_holds_the_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve_images_from_the_network(monkeypatch)
+
+    sent: Final = await _run_raw_request_pipeline(
+        monkeypatch, _MaskingGuardrail("masker"), _remote_image_in_a_message_with_text_request()
+    )
+
+    assert sent[1]["content"] == [
+        {"type": "text", "text": "I am [REDACTED]"},
+        {"type": "image_url", "image_url": {"url": _IMAGE_BYTES_URL}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_raw_request_step_leaves_the_request_as_an_earlier_step_left_it_when_that_step_changed_the_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve_images_from_the_network(monkeypatch)
+
+    sent: Final = await _run_raw_request_pipeline(
+        monkeypatch, _MaskingGuardrail("masker", drop_first_message=True), _remote_image_request()
+    )
+
+    assert sent == [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _IMAGE_URL}}]}]
 
 
 class _TextReturningGuardrail(CustomGuardrail):

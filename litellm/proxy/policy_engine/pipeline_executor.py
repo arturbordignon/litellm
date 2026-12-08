@@ -30,6 +30,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     UnifiedLLMGuardrails,
+    inline_request_images,
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.policy_engine.pipeline_types import (
@@ -38,7 +39,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     PipelineStep,
     PipelineStepResult,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -392,6 +393,69 @@ def _name_step_that_ran(
     add_guardrail_to_applied_guardrails_header(request_data={metadata_key: bucket}, guardrail_name=guardrail_name)
 
 
+_ATTACHMENT_SCANNED_KEYS: Final = ("messages", "input")
+_PAYLOAD_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_PAYLOAD_LIST: Final = TypeAdapter(list[object])
+
+
+def _carry_scan_changes(before: object, after: object, target: object) -> object:
+    """Apply what a scan changed, from `before` to `after`, at the same place in `target`."""
+    if before == after:
+        return target
+    if target == before:
+        return after
+    if isinstance(before, Mapping) and isinstance(after, Mapping) and isinstance(target, Mapping):
+        old: Final = _PAYLOAD_MAPPING.validate_python(before)
+        new: Final = _PAYLOAD_MAPPING.validate_python(after)
+        current: Final = _PAYLOAD_MAPPING.validate_python(target)
+        kept: Final = {key: value for key, value in current.items() if key not in old or key in new}
+        changed: Final = {
+            key: _carry_scan_changes(old.get(key), value, current.get(key))
+            for key, value in new.items()
+            if old.get(key) != value
+        }
+        return {**kept, **changed}
+    if isinstance(before, list) and isinstance(after, list) and isinstance(target, list):
+        olds: Final = _PAYLOAD_LIST.validate_python(before)
+        news: Final = _PAYLOAD_LIST.validate_python(after)
+        currents: Final = _PAYLOAD_LIST.validate_python(target)
+        if len(olds) == len(news) == len(currents):
+            return [
+                _carry_scan_changes(old_item, new_item, current_item)
+                for old_item, new_item, current_item in zip(olds, news, currents, strict=True)
+            ]
+    return target  # pyright: ignore[reportUnknownVariableType]  # the failed list check leaves target as list[Unknown]
+
+
+def _carry_inlined_images(
+    before_scan: Mapping[str, object],
+    hook_input: Mapping[str, object],
+    data: dict[str, object],  # mutable-ok: the outgoing request the step's copy was taken from
+) -> None:
+    """A scan_raw_request step scans a copy of the request, so the images the scan downloaded
+    go into the outgoing request too, and the model reads the bytes the filter read."""
+    carried: Final = {
+        key: _carry_scan_changes(before, hook_input.get(key), data.get(key))
+        for key, before in before_scan.items()
+        if hook_input.get(key) is not before
+    }
+    data.update(carried)
+
+
+async def _inline_step_images(
+    callback: CustomGuardrail,
+    hook_input: dict[str, object],  # mutable-ok: the step's copy of the request, rewritten by the scan
+    data: dict[str, object],  # mutable-ok: the outgoing request the step's copy was taken from
+    call_type: CallTypesLiteral,
+) -> None:
+    if not PipelineExecutor.supports_unified_execution(callback):
+        return
+    before_scan: Final = {key: hook_input.get(key) for key in _ATTACHMENT_SCANNED_KEYS}
+    await inline_request_images(callback, hook_input, call_type)
+    if hook_input is not data:
+        _carry_inlined_images(before_scan, hook_input, data)
+
+
 def _release_original_chunks(
     guardrail_name: str,
     reason: str,
@@ -671,6 +735,7 @@ class PipelineExecutor:
 
         try:
             if mode == "pre_call":
+                await _inline_step_images(callback, hook_input, data, call_type)  # pyright: ignore[reportArgumentType, reportUnknownArgumentType]  # request payload dicts and call_type are untyped here
                 response = await _run_pre_call_hook(target, callback, data, hook_input, user_api_key_dict, call_type)
             elif mode == "post_call" and streaming_chunks is not None:
                 if endpoint_translation is None:

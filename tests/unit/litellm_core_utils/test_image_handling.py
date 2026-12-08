@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_convert_url_to_base64,
     async_format_pdf_links,
+    async_inline_remote_images,
     async_inline_remote_media,
     async_serves_pdf,
     convert_url_to_base64,
@@ -31,6 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from tests.unit.conftest import AsyncOnlyImageFetch
 
 
 @pytest.fixture(autouse=True)
@@ -1000,3 +1002,72 @@ async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_se
 
     assert await _format_pdf_links(mode, messages) == tuple(messages)
     assert probe_server.seen == []
+
+
+
+
+async def test_async_inline_remote_images_inlines_only_the_given_part_type_at_the_top_level_and_inside_tool_results(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
+    pdf_url: Final = f"https://img.example/{uuid.uuid4()}.pdf"
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "url", "url": url}},
+                {"type": "document", "source": {"type": "url", "url": pdf_url}},
+                {"type": "image_url", "image_url": {"url": url}},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "image", "source": {"type": "url", "url": url}},
+                    ],
+                },
+            ],
+        }
+    ]
+
+    inlined: Final = await async_inline_remote_images(messages, "image")  # pyright: ignore[reportArgumentType]  # Anthropic-shaped content
+
+    base64_source: Final = {"type": "base64", "media_type": "image/png", "data": async_only_image_fetch.base64_png}
+    content: Final = inlined[0]["content"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert content[0] == {"type": "image", "source": base64_source}
+    assert content[1] == {"type": "document", "source": {"type": "url", "url": pdf_url}}
+    assert content[2] == {"type": "image_url", "image_url": {"url": url}}
+    assert content[3]["content"][1] == {"type": "image", "source": base64_source}
+    assert async_only_image_fetch.fetched == [url]
+
+
+async def test_async_inline_remote_images_reads_a_url_used_in_many_parts_once(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
+    messages: Final = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]},
+        {"role": "user", "content": [{"type": "image_url", "image_url": url}]},
+    ]
+
+    inlined: Final = await async_inline_remote_images(messages, "image_url")  # pyright: ignore[reportArgumentType]
+
+    assert async_only_image_fetch.fetched == [url]
+    assert inlined[0]["content"][0]["image_url"]["url"] == async_only_image_fetch.data_url  # pyright: ignore[reportTypedDictNotRequiredAccess,reportIndexIssue]
+    assert inlined[1]["content"][0]["image_url"] == async_only_image_fetch.data_url  # pyright: ignore[reportTypedDictNotRequiredAccess,reportIndexIssue]
+
+
+async def test_async_inline_remote_images_returns_the_same_list_when_no_part_of_the_type_is_remote(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]},
+        {
+            "role": "user",
+            "content": [{"type": "image", "source": {"type": "url", "url": f"https://img.example/{uuid.uuid4()}.png"}}],
+        },
+        {"role": "user", "content": "plain text"},
+    ]
+
+    assert await async_inline_remote_images(messages, "image_url") is messages  # pyright: ignore[reportArgumentType]
+    assert async_only_image_fetch.fetched == []

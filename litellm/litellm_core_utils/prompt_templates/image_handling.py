@@ -721,3 +721,48 @@ async def async_format_pdf_links(
         tuple(asyncio.create_task(_serves_pdf_within(url, in_flight)) for url in links)
     )
     return _with_pdf_formats(messages, zip(links, verdicts, strict=True), should_probe)
+
+
+
+def _tool_result(part: object) -> Mapping[str, object] | None:
+    fields: Final = _as_mapping(part)
+    return fields if fields is not None and fields.get("type") == "tool_result" else None
+
+
+def _tool_results(messages: Iterable[AllMessageValues]) -> tuple[Mapping[str, object], ...]:
+    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
+    return tuple(result for part in parts if (result := _tool_result(part)) is not None)
+
+
+def _inline_tool_results(
+    message: AllMessageValues, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]
+) -> AllMessageValues:
+    parts: Final = _content_parts(message)
+    inlined_parts: Final = [
+        _inline_message(part, data_urls, should_inline)  # pyright: ignore[reportArgumentType]  # a tool_result block holds content like a message
+        if _tool_result(part) is not None
+        else part
+        for part in parts
+    ]
+    return {**message, "content": inlined_parts} if parts else message  # pyright: ignore[reportReturnType]  # the same message with its tool_result blocks inlined
+
+
+async def async_inline_remote_images(
+    messages: list[AllMessageValues],  # mutable-ok: the request body carries messages as a list
+    part_type: str,
+) -> list[AllMessageValues]:  # mutable-ok: the request body carries messages as a list
+    """Download each distinct remote URL of `part_type` once, top level and inside `tool_result` blocks, and inline it."""
+
+    def should_inline(media: RemoteMedia) -> bool:
+        return media.part_type == part_type
+
+    remote_urls: Final = _remote_urls_to_inline((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
+    if not remote_urls:
+        return messages
+    data_urls: Final = MappingProxyType(
+        dict(zip(remote_urls, await async_convert_urls_to_base64(remote_urls), strict=True))
+    )
+    return [
+        _inline_tool_results(_inline_message(message, data_urls, should_inline), data_urls, should_inline)
+        for message in messages
+    ]
