@@ -23,8 +23,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Final
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, Dict, Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -385,7 +385,7 @@ def test__is_remote_module_url_raises_on_unexpected_iteration():
 
 
 def test__scrub_guardrail_inner_strips_remote_callbacks_and_guardrail():
-    inner: dict[str, Any] = {
+    inner: Dict[str, Any] = {
         "callbacks": ["safe.mod", "s3://attacker/m.py", "gcs://x/y.py"],
         "guardrail": "s3://attacker/g.py",
         "default_on": True,
@@ -439,7 +439,7 @@ def test__scrub_db_overlay_remote_module_loads_invalid_non_dict_returns_input():
 
 
 def test_resolve_complexity_router_plugins_no_plugins_key_is_a_noop():
-    config: dict[str, Any] = {"tiers": {"SIMPLE": "gpt-4o-mini"}}
+    config: Dict[str, Any] = {"tiers": {"SIMPLE": "gpt-4o-mini"}}
     resolve_complexity_router_plugins(model_name="smart-router", complexity_router_config=config, config_file_path=None)
     assert config == {"tiers": {"SIMPLE": "gpt-4o-mini"}}
 
@@ -449,7 +449,7 @@ def test_resolve_complexity_router_plugins_resolves_dotted_path_to_live_instance
     plugin_file.write_text(
         "class _Plugin:\n    async def run(self, context):\n        return context\n\nmy_plugin_instance = _Plugin()\n"
     )
-    config: dict[str, Any] = {"plugins": ["my_plugin.my_plugin_instance"]}
+    config: Dict[str, Any] = {"plugins": ["my_plugin.my_plugin_instance"]}
 
     resolve_complexity_router_plugins(
         model_name="smart-router",
@@ -766,7 +766,7 @@ def test_validate_deployment_max_agentic_loops_names_the_offending_model():
 def test_resolve_complexity_router_plugins_rejects_non_routing_plugin_object(tmp_path):
     plugin_file = tmp_path / "bad_plugin.py"
     plugin_file.write_text("not_a_plugin = object()\n")
-    config: dict[str, Any] = {"plugins": ["bad_plugin.not_a_plugin"]}
+    config: Dict[str, Any] = {"plugins": ["bad_plugin.not_a_plugin"]}
 
     with pytest.raises(ValueError, match="does not implement the RoutingPlugin interface"):
         resolve_complexity_router_plugins(
@@ -790,7 +790,7 @@ def test_resolve_complexity_router_plugins_rejects_synchronous_run_method(tmp_pa
         "\n"
         "sync_plugin_instance = _SyncPlugin()\n"
     )
-    config: dict[str, Any] = {"plugins": ["sync_plugin.sync_plugin_instance"]}
+    config: Dict[str, Any] = {"plugins": ["sync_plugin.sync_plugin_instance"]}
 
     with pytest.raises(ValueError, match="does not implement the RoutingPlugin interface"):
         resolve_complexity_router_plugins(
@@ -2386,7 +2386,6 @@ async def test_ProxyConfig_lists_each_search_tool_as_its_own_json_record(
         "    news-search (exa_ai)",
     ], messages
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("already_on", "config_value"),
@@ -2431,6 +2430,7 @@ async def test_ProxyConfig_load_config_keeps_startup_output_off_once_either_sett
     assert litellm.suppress_startup_output is True
     assert "Setting Cache on Proxy" not in out, out
     assert "Proxy initialized with Search Tools:" not in out, out
+
 
 
 def test_ProxyConfig_merge_config_and_db_search_tools_returns_superset():
@@ -3264,7 +3264,7 @@ async def test_ProxyConfig_load_config_wires_config_reload_interval(tmp_path, mo
     """general_settings.proxy_config_reload_interval_seconds must reach the proxy_server
     module global that schedules the DB config-reload jobs, so operators can tune multi-pod
     convergence from config.yaml."""
-    from litellm.proxy import proxy_server
+    import litellm.proxy.proxy_server as proxy_server
 
     f = tmp_path / "c.yaml"
     f.write_text(
@@ -3988,7 +3988,7 @@ def test_ProxyConfig__add_deployment_resolves_env_refs_for_aws_bedrock_auth_para
     fake_router.apply = MagicMock(return_value=ApplyResult(version=1, upserted=[True]))
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", fake_router)
     pc = ProxyConfig()
-    litellm_params: dict[str, Any] = {"model": "bedrock/anthropic.claude-v2"}
+    litellm_params: Dict[str, Any] = {"model": "bedrock/anthropic.claude-v2"}
     for key, (env_name, _) in aws_env.items():
         litellm_params[key] = f"os.environ/{env_name}"
     db_model = SimpleNamespace(
@@ -5070,9 +5070,7 @@ async def test_ProxyConfig__update_general_settings_does_not_warn_about_a_stored
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await pc._update_general_settings({"budget_rollover": True, "enforce_user_param": True})
 
-    warned: Final = [
-        record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()
-    ]
+    warned: Final = [record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()]
     assert warned == ["general_settings.enforce_user_param"]
 
 
@@ -5092,14 +5090,10 @@ async def test_ProxyConfig__update_general_settings_warns_once_each_time_the_sto
         await pc._update_general_settings('{"store_prompts_in_spend_logs": true}')
 
     warnings: Final = [record.getMessage() for record in caplog.records if "JSON object" in record.getMessage()]
-    assert (
-        warnings
-        == [
-            "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
-            "every stored general setting."
-        ]
-        * 2
-    )
+    assert warnings == [
+        "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
+        "every stored general setting."
+    ] * 2
 
 
 def _paused_scheduler(monkeypatch):
@@ -5645,9 +5639,7 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     rebuild_routes: Final = AsyncMock()
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
-    monkeypatch.setattr(
-        proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row))
-    )
+    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row)))
     monkeypatch.setattr(pass_through_endpoints, "initialize_pass_through_endpoints_in_db", rebuild_routes)
     monkeypatch.setattr(pc, "_should_load_db_object", lambda *, object_type: object_type == "pass_through_endpoints")
     monkeypatch.setattr(pc, "get_credentials", AsyncMock())
@@ -5655,6 +5647,7 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     await pc.add_deployment(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), ui_settings_already_synced=True)
 
     assert rebuild_routes.await_count == (1 if rebuilds_routes else 0)
+
 
 
 # ---------------------------------------------------------------------------
@@ -6240,7 +6233,7 @@ def clean_agent_registry():
         global_agent_registry.config_agents = original_config_agents
 
 
-def _config_agent(agent_name: str) -> dict[str, Any]:
+def _config_agent(agent_name: str) -> Dict[str, Any]:
     return {
         "agent_name": agent_name,
         "agent_card_params": {
@@ -6324,7 +6317,9 @@ async def test_ProxyStartupEvent_jwt_auth_resolves_agent_claims_against_live_reg
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", jwks_url)
-    proxy_server.jwks_cache.set_cache(key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}])
+    proxy_server.jwks_cache.set_cache(
+        key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}]
+    )
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", proxy_server.litellm_jwtauth)
     proxy_server.ProxyStartupEvent._initialize_jwt_auth(
@@ -6485,7 +6480,7 @@ async def test_add_deployment_re_reads_ui_settings_so_other_pods_converge(monkey
     Startup used to be the only read, so a proxy admin flipping a runtime flag reached the pod
     that served the PATCH and nowhere else until every other pod restarted.
     """
-    general_settings: dict[str, Any] = {"allow_agents_for_team_admins": False}
+    general_settings: Dict[str, Any] = {"allow_agents_for_team_admins": False}
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
 
     prisma_client = MagicMock()
@@ -6512,7 +6507,7 @@ async def test_add_deployment_re_reads_ui_settings_so_other_pods_converge(monkey
 @pytest.mark.asyncio
 async def test_add_deployment_syncs_ui_settings_even_when_the_model_reconcile_fails(monkeypatch):
     """A broken model reconcile must not strand every pod on stale settings."""
-    general_settings: dict[str, Any] = {"allow_agents_for_team_admins": False}
+    general_settings: Dict[str, Any] = {"allow_agents_for_team_admins": False}
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
 
     prisma_client = MagicMock()
