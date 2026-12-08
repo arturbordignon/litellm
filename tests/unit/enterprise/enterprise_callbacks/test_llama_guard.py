@@ -68,7 +68,7 @@ def guard_model(monkeypatch: pytest.MonkeyPatch) -> _FakeGuard:
 async def _moderate(data: dict[str, object]) -> dict[str, object]:
     hook: Final = _ENTERPRISE_LlamaGuard(model_name=f"{_PROVIDER}/guard")
     return await hook.async_moderation_hook(
-        data=data, user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"), call_type="acompletion"
+        data=data, user_api_key_dict=UserAPIKeyAuth(api_key="test-api-key"), call_type="acompletion"
     )
 
 
@@ -250,3 +250,45 @@ async def test_an_unsafe_message_cancels_the_pending_guard_calls(guard_model: _F
 
     assert refused.value.status_code == 400
     assert sorted(cancelled) == ["turn 1", "turn 2", "turn 3"]
+
+
+@pytest.mark.asyncio
+async def test_earlier_anthropic_tool_result_content_is_moderated(guard_model: _FakeGuard) -> None:
+    with pytest.raises(HTTPException) as exc:
+        await _moderate(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t1", "content": f"result {_UNSAFE_MARKER}"},
+                        ],
+                    },
+                    _user("benign follow-up"),
+                ]
+            }
+        )
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_earlier_anthropic_tool_result_nested_blocks_are_moderated(guard_model: _FakeGuard) -> None:
+    with pytest.raises(HTTPException) as exc:
+        await _moderate(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t2",
+                                "content": [{"type": "text", "text": f"nested {_UNSAFE_MARKER}"}],
+                            },
+                        ],
+                    },
+                    _user("benign follow-up"),
+                ]
+            }
+        )
+    assert exc.value.status_code == 400

@@ -34,14 +34,27 @@ _CONTENT: Final[TypeAdapter[str | list[Mapping[str, object] | str] | None]] = Ty
 )
 
 
-def _message_text(message: Mapping[str, object]) -> str:
-    content: Final = _CONTENT.validate_python(message.get("content"))
+def _extract_content_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        texts: Final = (part.get("text") for part in content if isinstance(part, Mapping))
-        return "\n".join(text for text in texts if isinstance(text, str))
+        parts: Final[list[str]] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                nested = _extract_content_text(part.get("content"))
+                if nested:
+                    parts.append(nested)
+        return "\n".join(parts)
     return ""
+
+
+def _message_text(message: Mapping[str, object]) -> str:
+    return _extract_content_text(_CONTENT.validate_python(message.get("content")))
 
 
 def _earlier_message_windows(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
