@@ -4,6 +4,7 @@ import itertools
 import json
 import re
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -28,7 +29,6 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
-from litellm._uuid import uuid
 from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
@@ -52,6 +52,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
@@ -2541,6 +2542,7 @@ class LiteLLMProxyRequestSetup:
             "user_api_key_app_alias",
             "user_api_key_app_group_id",
             "agent_actor_chain",
+            SPEND_LOG_REQUEST_ID_METADATA_KEY,
         )
         if any(key in data[_metadata_variable_name] for key in protected_keys):
             incoming_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[_metadata_variable_name])
@@ -3187,6 +3189,10 @@ async def add_litellm_data_to_request(
         tag for tag in _metadata_string_tags(_normalized_metadata_by_field.values()) if not is_system_tag(tag)
     )
     # Strip spoofable auth metadata from user-supplied metadata dict
+    for _meta_field in ("metadata", "litellm_metadata"):
+        _candidate_meta = data.get(_meta_field)
+        if isinstance(_candidate_meta, dict) and SPEND_LOG_REQUEST_ID_METADATA_KEY in _candidate_meta:
+            del _candidate_meta[SPEND_LOG_REQUEST_ID_METADATA_KEY]
     _user_metadata = data.get("metadata")
     if isinstance(_user_metadata, dict):
         for _mk in list(_user_metadata.keys()):
@@ -3469,6 +3475,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if _headers.get("x-litellm-call-id"):
+        data[_metadata_variable_name][SPEND_LOG_REQUEST_ID_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            str(uuid.uuid4())
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:

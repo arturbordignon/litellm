@@ -30,6 +30,7 @@ from litellm.constants import (
     MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB,
     REDACTED_BY_LITELM_STRING,
     ROUTE_CALL_TYPE_METADATA_KEY,
+    SPEND_LOG_REQUEST_ID_METADATA_KEY,
 )
 from litellm.constants import (
     MAX_STRING_LENGTH_PROMPT_IN_DB as DEFAULT_MAX_STRING_LENGTH_PROMPT_IN_DB,
@@ -420,6 +421,22 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
 JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX: Final = "_guardrail_cost"
 
 
+def _server_spend_log_request_id(kwargs: Mapping[str, object], metadata: Mapping[str, object]) -> str | None:
+    candidate: Final = metadata.get(SPEND_LOG_REQUEST_ID_METADATA_KEY)
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if params is None:
+        return None
+    for key in ("litellm_metadata", "metadata"):
+        nested = as_str_mapping(params.get(key))
+        if nested is not None:
+            nested_candidate = nested.get(SPEND_LOG_REQUEST_ID_METADATA_KEY)
+            if isinstance(nested_candidate, str) and nested_candidate:
+                return nested_candidate
+    return None
+
+
 def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], kwargs: Mapping[str, object]) -> str:
     if call_type == CallTypes.aretrieve_batch.value:
         return BATCH_COST_REQUEST_ID_SUFFIX
@@ -436,11 +453,18 @@ def get_spend_logs_id(
     kwargs: Mapping[str, object],
     metadata: Mapping[str, object] = EMPTY_MAPPING,
 ) -> str | None:
-    standard_logging_payload = kwargs.get("standard_logging_object")
+    standard_logging_payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+    standard_logging_id: Final = standard_logging_payload.get("id") if standard_logging_payload is not None else None
+    call_id: Final = kwargs.get("litellm_call_id")
+    server_request_id: Final = _server_spend_log_request_id(kwargs, metadata)
+    fallback_call_id: Final = server_request_id if server_request_id is not None else call_id
+    non_client_logging_id: Final = (
+        None if server_request_id is not None and standard_logging_id == call_id else standard_logging_id
+    )
     candidate_ids: Final = (
         response_obj.get("id"),
-        standard_logging_payload.get("id") if isinstance(standard_logging_payload, dict) else None,
-        kwargs.get("litellm_call_id"),
+        non_client_logging_id,
+        fallback_call_id,
     )
     resolved_id: Final = next(
         (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
@@ -451,9 +475,12 @@ def get_spend_logs_id(
     charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
     if charged_video is not None:
         return f"{charged_video}{VIDEO_COST_REQUEST_ID_SUFFIX}"
-    call_id: Final = kwargs.get("litellm_call_id")
-    if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
-        return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
+    if (
+        pays_only_its_guardrail(call_type, kwargs, response_cost)
+        and isinstance(fallback_call_id, str)
+        and fallback_call_id
+    ):
+        return f"{fallback_call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
     return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
 
 
