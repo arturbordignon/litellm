@@ -223,3 +223,43 @@ def test_a_row_stored_as_json_text_is_fetched_by_id_as_an_object(mock_prisma_cli
     assert response.status_code == 200, response.text
     assert response.json()["before_value"]["team_id"] == "team-1"
     assert "sk-abcdef1234567890" not in response.text
+
+
+@pytest.mark.parametrize("role", ["org_admin", "internal_user", "internal_user_viewer", "team", None])
+@pytest.mark.parametrize("path", ["/audit", "/audit/test-audit-log-1"])
+def test_non_proxy_admin_roles_cannot_read_audit_logs(
+    mock_prisma_client: MagicMock, role: str | None, path: str
+) -> None:
+    previous: Final = app.dependency_overrides.get(user_api_key_auth)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    try:
+        response: Final = client.get(path)
+    finally:
+        if previous is not None:
+            app.dependency_overrides[user_api_key_auth] = previous
+        else:
+            app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 403, response.text
+    mock_prisma_client.db.litellm_auditlog.find_many.assert_not_called()
+    mock_prisma_client.db.litellm_auditlog.find_unique.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["proxy_admin", "proxy_admin_viewer"])
+def test_proxy_admin_and_viewer_roles_can_read_audit_logs(mock_prisma_client: MagicMock, role: str) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [AuditLogResponse(**MOCK_AUDIT_LOG)]
+    mock_prisma_client.db.litellm_auditlog.count.return_value = 1
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = AuditLogResponse(**MOCK_AUDIT_LOG)
+    previous: Final = app.dependency_overrides.get(user_api_key_auth)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    try:
+        list_response: Final = client.get("/audit")
+        detail_response: Final = client.get("/audit/test-audit-log-1")
+    finally:
+        if previous is not None:
+            app.dependency_overrides[user_api_key_auth] = previous
+        else:
+            app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert list_response.status_code == 200, list_response.text
+    assert detail_response.status_code == 200, detail_response.text
