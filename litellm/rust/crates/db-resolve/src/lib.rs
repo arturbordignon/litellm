@@ -1,7 +1,9 @@
+mod database_url;
 mod endpoint;
 mod error;
 mod location;
 mod probe;
+mod quaint;
 mod query;
 mod settings;
 mod tls;
@@ -14,6 +16,7 @@ use litellm_secrets::SecretResolver;
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
+pub use quaint::{QuaintUrl, RootCert, quaint_url};
 
 use location::Location;
 use settings::PoolSettings;
