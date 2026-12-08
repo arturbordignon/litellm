@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
+use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL, interpret};
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
-use litellm_repositories::{Database, KeyRepository, Side};
+use litellm_repositories::{
+    ConfigRepository, Database, GatewayRequestCount, GatewayRequestRepository, KeyRepository, Side,
+};
 use rstest::rstest;
 
 struct NoEvents;
@@ -46,15 +49,18 @@ async fn postgres_with_key() -> (MigratedPostgres, String) {
     (postgres, token)
 }
 
-async fn key_read_through(url: &str, token: &str) -> Option<String> {
+async fn repositories(url: &str) -> Database {
     let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay()).await.unwrap();
-    let database = Database::new(
+    Database::new(
         Pools::new(&endpoint, None).unwrap(),
         Arc::new(NoEvents),
         None,
         endpoint.names_statements(),
-    );
-    KeyRepository::new(database)
+    )
+}
+
+async fn key_read_through(url: &str, token: &str) -> Option<String> {
+    KeyRepository::new(repositories(url).await)
         .find(token, Side::Writer)
         .await
         .unwrap()
@@ -97,33 +103,105 @@ async fn tenant_postgres() -> (MigratedPostgres, String) {
 }
 
 #[rstest]
-#[case::pgbouncer(PoolerImage::PgBouncer)]
-#[case::supavisor(PoolerImage::Supavisor)]
+#[case::pgbouncer_session(PoolerImage::PgBouncer, PoolMode::Session)]
+#[case::pgbouncer_transaction(PoolerImage::PgBouncer, PoolMode::Transaction)]
+#[case::supavisor_session(PoolerImage::Supavisor, PoolMode::Session)]
+#[case::supavisor_transaction(PoolerImage::Supavisor, PoolMode::Transaction)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_custom_schema_reaches_a_key_through_a_session_pooler(#[case] image: PoolerImage) {
+async fn a_custom_schema_reaches_a_key_through_a_pooler(
+    #[case] image: PoolerImage,
+    #[case] mode: PoolMode,
+) {
     let (postgres, token) = tenant_postgres().await;
-    let pooler = Pooler::start(image, PoolMode::Session, &postgres)
-        .await
-        .unwrap();
-    let url = format!("{}?schema=tenant", pooler.url());
+    let pooler = Pooler::start(image, mode, &postgres).await.unwrap();
+    let url = match mode {
+        PoolMode::Session => format!("{}?schema=tenant", pooler.url()),
+        PoolMode::Transaction => format!("{}?schema=tenant&pgbouncer=true", pooler.url()),
+    };
 
     assert_eq!(key_read_through(&url, &token).await, Some(token));
 }
 
-// A transaction pooler hands each transaction any server connection, so no client can set the schema there
-// and the role supplies it. The pool only has to connect.
+#[rstest]
+#[case::one_backend(1)]
+#[case::several_backends(4)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_schema_set_on_the_role_reaches_a_key_through_a_transaction_pooler() {
-    let (postgres, token) = tenant_postgres().await;
-    configure_schema(
-        &postgres,
-        "ALTER ROLE postgres IN DATABASE postgres SET search_path = tenant",
-    )
-    .await;
-    let pooler = Pooler::start(PoolerImage::PgBouncer, PoolMode::Transaction, &postgres)
+async fn config_reads_and_request_counts_follow_their_schema(#[case] server_connections: u16) {
+    let postgres = MigratedPostgres::start().await.unwrap();
+    configure_schema(&postgres, r#"
+        CREATE SCHEMA "Other Schema";
+        ALTER ROLE postgres IN DATABASE postgres SET search_path = 'Other Schema', public;
+        CREATE TABLE "Other Schema"."LiteLLM_Config" (LIKE public."LiteLLM_Config" INCLUDING ALL);
+        CREATE TABLE "Other Schema"."LiteLLM_DailyGatewayRequests" (LIKE public."LiteLLM_DailyGatewayRequests" INCLUDING ALL);
+        CREATE TABLE "Other Schema"."LiteLLM_DailyGatewayFailedRequests" (LIKE public."LiteLLM_DailyGatewayFailedRequests" INCLUDING ALL);
+        ALTER TABLE "Other Schema"."LiteLLM_DailyGatewayRequests" ADD CHECK (successful_requests >= 0);
+        INSERT INTO public."LiteLLM_Config" (param_name, reload_revision) VALUES ('scope', 11);
+        INSERT INTO "Other Schema"."LiteLLM_Config" (param_name, reload_revision) VALUES ('scope', 22);
+    "#).await;
+    let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, server_connections)
         .await
         .unwrap();
-    let url = format!("{}?schema=tenant&pgbouncer=true", pooler.url());
-
-    assert_eq!(key_read_through(&url, &token).await, Some(token));
+    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay())
+        .await
+        .unwrap();
+    let observer_pool = endpoint.pool().unwrap();
+    let mut observer = observer_pool.acquire().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Checks the database session state between repository calls"
+    )]
+    let path = || sqlx::query_scalar::<_, String>("SHOW search_path").persistent(false);
+    let original = path().fetch_one(&mut *observer).await.unwrap();
+    let scoped = repositories(&format!(
+        "{}?pgbouncer=true&schema=Other%20Schema",
+        pooler.url()
+    ))
+    .await;
+    let rows = ConfigRepository::new(scoped)
+        .find_many(&["scope".into()])
+        .await
+        .unwrap();
+    assert_eq!(rows.first().map(|row| row.reload_revision), Some(22));
+    assert_eq!(path().fetch_one(&mut *observer).await.unwrap(), original);
+    let config =
+        ConfigRepository::new(repositories(&format!("{}?pgbouncer=true", pooler.url())).await);
+    let rows = config.find_many(&["scope".into()]).await.unwrap();
+    assert_eq!(rows.first().map(|row| row.reload_revision), Some(11));
+    let run = async |params: &str, revision: i64, successes: i64| {
+        let db = repositories(&format!("{}?pgbouncer=true{params}", pooler.url())).await;
+        let config = ConfigRepository::new(db.clone());
+        let counts = GatewayRequestRepository::new(db);
+        let count = |successful_requests| GatewayRequestCount {
+            date: "2026-01-01".into(),
+            category: Category::Llm,
+            route: "/scope".into(),
+            status_code: 200,
+            successful_requests,
+            failed_requests: 0,
+        };
+        if revision == 22 {
+            assert!(counts.increment(&[count(-1)]).await.is_err());
+        }
+        for _ in 0..5 {
+            let rows = config.find_many(&["scope".into()]).await.unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.reload_revision)
+                    .collect::<Vec<_>>(),
+                [revision]
+            );
+            counts.increment(&[count(successes)]).await.unwrap();
+        }
+    };
+    tokio::join!(
+        run("&schema=Other%20Schema", 22, 2),
+        run("&schema=public", 11, 3),
+        run("", 11, 5)
+    );
+    #[expect(clippy::disallowed_methods, reason = "Reads both fixture schemas independently of the repository")]
+    let totals: (i64, i64) = sqlx::query_as(r#"SELECT
+        (SELECT successful_requests FROM public."LiteLLM_DailyGatewayRequests" WHERE route = '/scope'),
+        (SELECT successful_requests FROM "Other Schema"."LiteLLM_DailyGatewayRequests" WHERE route = '/scope')"#)
+        .fetch_one(postgres.pool()).await.unwrap();
+    assert_eq!(totals, (15, 35));
 }

@@ -11,7 +11,6 @@ use crate::{
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
-const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
 const STRICT: &str = "strict";
 const ENABLED: &str = "true";
@@ -115,11 +114,6 @@ pub(crate) fn endpoint(
     let params = &location.params;
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = Tls::read(params).ssl(tls_offered);
-    let search_path = params
-        .schema
-        .as_deref()
-        .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| format!("\"{schema}\""));
     let (options, unsent) = session_options(params, &overlay.session_timeouts);
     let connection_limit = pinned!(params, connection_limit);
     let max_connections = match (limits.max_connections, connection_limit.text) {
@@ -169,7 +163,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
-        search_path,
+        schema: params.schema.clone(),
         options,
         statement_cache_capacity,
         pool: PoolLimits {

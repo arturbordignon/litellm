@@ -76,7 +76,6 @@ impl RefusalWatch {
     }
 }
 
-#[derive(Clone)]
 struct FailFastPool {
     pool: PgPool,
     watch: Option<Arc<RefusalWatch>>,
@@ -95,8 +94,14 @@ impl FailFastPool {
     }
 }
 
-#[derive(Clone)]
+/// A connection and the schema configured on the endpoint that supplied it.
+pub struct Checkout<'a> {
+    pub connection: Connection,
+    pub schema: Option<&'a str>,
+}
+
 struct Side {
+    schema: Option<String>,
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
@@ -120,6 +125,7 @@ impl Side {
                 pool,
                 watch: RefusalWatch::of(endpoint).map(Arc::new),
             },
+            schema: endpoint.schema.clone(),
             recycled,
             breaker: Breaker::new(
                 Config {
@@ -132,12 +138,19 @@ impl Side {
         })
     }
 
-    async fn acquire_unless_skipped(&self) -> Option<Connection> {
+    fn checkout(&self, connection: Connection) -> Checkout<'_> {
+        Checkout {
+            connection,
+            schema: self.schema.as_deref(),
+        }
+    }
+
+    async fn acquire_unless_skipped(&self) -> Option<Checkout<'_>> {
         let admission = self.breaker.admit(Instant::now()).ok()?;
         match self.pool.acquire().await {
             Ok(connection) => {
                 admission.record_success();
-                Some(connection)
+                Some(self.checkout(connection))
             }
             Err(_) => {
                 admission.record_failure(Failure::Hard, Instant::now());
@@ -146,19 +159,19 @@ impl Side {
         }
     }
 
-    async fn acquire(&self) -> Result<Connection, Error> {
+    async fn acquire(&self) -> Result<Checkout<'_>, Error> {
         let result = self.pool.acquire().await;
         if result.is_err() {
             self.breaker.record_failure(Failure::Hard, Instant::now());
         }
-        Ok(result?)
+        Ok(self.checkout(result?))
     }
 }
 
-async fn acquire_preferring(
-    preferred: &Side,
-    fallback: Option<&Side>,
-) -> Result<Connection, Error> {
+async fn acquire_preferring<'a>(
+    preferred: &'a Side,
+    fallback: Option<&'a Side>,
+) -> Result<Checkout<'a>, Error> {
     let Some(fallback) = fallback else {
         return preferred.acquire().await;
     };
@@ -170,15 +183,15 @@ async fn acquire_preferring(
 
 #[derive(Clone)]
 pub struct Pools {
-    writer: Side,
-    reader: Option<Side>,
+    writer: Arc<Side>,
+    reader: Option<Arc<Side>>,
 }
 
 impl Pools {
     pub fn new(writer: &Endpoint, reader: Option<&Endpoint>) -> Result<Self, Error> {
         Ok(Self {
-            writer: Side::new(writer)?,
-            reader: reader.map(Side::new).transpose()?,
+            writer: Arc::new(Side::new(writer)?),
+            reader: reader.map(Side::new).transpose()?.map(Arc::new),
         })
     }
 
@@ -190,20 +203,20 @@ impl Pools {
         self.reader.as_ref().map(|reader| &reader.pool.pool)
     }
 
-    pub async fn read(&self) -> Result<Connection, Error> {
+    pub async fn read(&self) -> Result<Checkout<'_>, Error> {
         match &self.reader {
             Some(reader) => acquire_preferring(reader, Some(&self.writer)).await,
             None => self.writer.acquire().await,
         }
     }
 
-    pub async fn read_after_write(&self) -> Result<Connection, Error> {
-        acquire_preferring(&self.writer, self.reader.as_ref()).await
+    pub async fn read_after_write(&self) -> Result<Checkout<'_>, Error> {
+        acquire_preferring(&self.writer, self.reader.as_deref()).await
     }
 
     /// A connection from the writer alone, failing while the writer is down rather than serving a read
     /// replica that may lag behind its latest commit.
-    pub async fn writer_only(&self) -> Result<Connection, Error> {
+    pub async fn writer_only(&self) -> Result<Checkout<'_>, Error> {
         self.writer.acquire().await
     }
 
@@ -385,8 +398,8 @@ mod tests {
         let writer = database_endpoint()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
 
-        assert!(is_read_only(&mut *pools.read().await?).await?);
-        assert!(!is_read_only(&mut *pools.read_after_write().await?).await?);
+        assert!(is_read_only(&mut pools.read().await?.connection).await?);
+        assert!(!is_read_only(&mut pools.read_after_write().await?.connection).await?);
         assert!(!is_read_only(&mut *pools.writer().acquire().await?).await?);
         Ok(())
     }
@@ -396,7 +409,7 @@ mod tests {
     async fn writes_sent_to_the_reader_fail_read_only() -> Result<(), Box<dyn StdError>> {
         let writer = database_endpoint()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
-        let mut connection = pools.read().await?;
+        let mut connection = pools.read().await?.connection;
 
         #[expect(clippy::disallowed_methods, reason = "A scratch table needs no schema")]
         let error = sqlx::query("CREATE TABLE native_reader_write_probe (id int)")
@@ -417,8 +430,8 @@ mod tests {
         let pools = Pools::new(&database_endpoint()?, None)?;
 
         assert!(pools.reader_pool().is_none());
-        assert!(!is_read_only(&mut *pools.read().await?).await?);
-        assert!(!is_read_only(&mut *pools.read_after_write().await?).await?);
+        assert!(!is_read_only(&mut pools.read().await?.connection).await?);
+        assert!(!is_read_only(&mut pools.read_after_write().await?.connection).await?);
         Ok(())
     }
 
@@ -428,9 +441,9 @@ mod tests {
         let writer = database_endpoint()?;
         let pools = Pools::new(&writer, Some(&unreachable(&writer)))?;
 
-        assert!(!is_read_only(&mut *pools.read().await?).await?);
+        assert!(!is_read_only(&mut pools.read().await?.connection).await?);
         let started = Instant::now();
-        assert!(!is_read_only(&mut *pools.read().await?).await?);
+        assert!(!is_read_only(&mut pools.read().await?.connection).await?);
 
         assert!(started.elapsed().as_secs_f64() < 1.0);
         Ok(())
@@ -442,7 +455,7 @@ mod tests {
         let reader = read_only(&database_endpoint()?);
         let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
 
-        assert!(is_read_only(&mut *pools.read().await?).await?);
+        assert!(is_read_only(&mut pools.read().await?.connection).await?);
         assert!(pools.writer().acquire().await.is_err());
         Ok(())
     }
@@ -454,9 +467,9 @@ mod tests {
         let reader = read_only(&database_endpoint()?);
         let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
 
-        assert!(is_read_only(&mut *pools.read_after_write().await?).await?);
+        assert!(is_read_only(&mut pools.read_after_write().await?.connection).await?);
         let started = Instant::now();
-        assert!(is_read_only(&mut *pools.read_after_write().await?).await?);
+        assert!(is_read_only(&mut pools.read_after_write().await?.connection).await?);
 
         assert!(started.elapsed().as_secs_f64() < 1.0);
         Ok(())
@@ -471,7 +484,7 @@ mod tests {
 
         assert!(pools.writer_only().await.is_err());
         assert!(pools.writer_only().await.is_err());
-        assert!(is_read_only(&mut *pools.read().await?).await?);
+        assert!(is_read_only(&mut pools.read().await?.connection).await?);
         Ok(())
     }
 
@@ -482,7 +495,7 @@ mod tests {
         let writer = database_endpoint()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
 
-        assert!(!is_read_only(&mut *pools.writer_only().await?).await?);
+        assert!(!is_read_only(&mut pools.writer_only().await?.connection).await?);
         Ok(())
     }
 
@@ -521,7 +534,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: None,
-            search_path: None,
+            schema: None,
             options: Vec::new(),
             statement_cache_capacity: 0,
             pool: PoolLimits {

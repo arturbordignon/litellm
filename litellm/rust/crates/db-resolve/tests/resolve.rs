@@ -53,7 +53,7 @@ fn endpoint() -> Endpoint {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: Some("litellm-native".to_owned()),
-        search_path: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -88,7 +88,7 @@ general_settings:
             writer: Endpoint {
                 port: 6543,
                 password: Some(SecretValue::new("p@ss")),
-                search_path: Some("\"tenant\"".to_owned()),
+                schema: Some("tenant".to_owned()),
                 options: vec![
                     ("statement_timeout".to_owned(), "5000".to_owned()),
                     ("lock_timeout".to_owned(), "2500".to_owned()),
@@ -129,7 +129,7 @@ async fn discrete_variables_assemble_the_writer_and_a_root_cert_alone_verifies()
             password: Some(SecretValue::new("p@ss/word")),
             ssl_mode: SslMode::VerifyFull,
             ssl_root_cert: Some(PathBuf::from("/etc/ssl/rds.pem")),
-            search_path: Some("\"tenant\"".to_owned()),
+            schema: Some("tenant".to_owned()),
             ..endpoint()
         }
     );
@@ -458,7 +458,7 @@ fn budgeted_endpoint() -> Endpoint {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: Some("litellm-native".to_owned()),
-        search_path: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -493,7 +493,7 @@ fn budgeted_endpoint() -> Endpoint {
         username: "svc@corp".to_owned(),
         ssl_mode: SslMode::VerifyFull,
         ssl_root_cert: Some(PathBuf::from("/certs/root.pem")),
-        search_path: Some("\"Tenant\"".to_owned()),
+        schema: Some("Tenant".to_owned()),
         options: vec![
             ("statement_timeout".to_owned(), "30000".to_owned()),
             ("lock_timeout".to_owned(), "5000".to_owned()),
@@ -504,7 +504,7 @@ fn budgeted_endpoint() -> Endpoint {
 )]
 #[case::require_without_strict_never_verifies_the_operator_cert(
     "postgresql://u@db/proxy?sslmode=require&sslcert=/certs/root.pem&schema=public",
-    Endpoint { ssl_mode: SslMode::Require, ..budgeted_endpoint() }
+    Endpoint { schema: Some("public".to_owned()), ssl_mode: SslMode::Require, ..budgeted_endpoint() }
 )]
 #[case::disable_wins_over_strict(
     "postgresql://u@db/proxy?sslmode=disable&sslaccept=strict",
