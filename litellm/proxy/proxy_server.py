@@ -8863,9 +8863,7 @@ class ProxyConfig:
         decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
             self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
         )
-        appliable: Final = {
-            key: stored for key, stored in decrypted.items() if not self._is_blocked_db_env_key(key)
-        }
+        appliable: Final = {key: stored for key, stored in decrypted.items() if not self._is_blocked_db_env_key(key)}
         applied: Final = {**appliable, **{key.upper(): decrypted_value for key, decrypted_value in appliable.items()}}
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
