@@ -3933,11 +3933,12 @@ def test_a_model_less_batch_request_follows_the_key_model_list_for_the_environme
             return_value=httpx.Response(200, json={"object": "list", "data": [], "has_more": False})
         )
         upstream.route().mock(return_value=httpx.Response(404, json={"error": "not found"}))
+        auth_scheme: Final = "Bearer"
         response: Final = TestClient(proxy_server.app).request(
             method,
             url,
             json=_MODEL_LESS_BATCH_BODY if method == "POST" and url.endswith("batches") else None,
-            headers={"Authorization": "Bearer test-key"},
+            headers={"Authorization": f"{auth_scheme} test-token"},
         )
 
     assert (response.status_code, bool(batch_route.calls)) == (expected_status, expected_status == 200), response.text

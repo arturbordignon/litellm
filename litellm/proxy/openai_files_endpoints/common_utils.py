@@ -1257,31 +1257,40 @@ def _model_lists_reach_no_provider_deployment(
     return any(not any(map(may_reach, (*model_list, *team_aliases))) for model_list in lists)
 
 
-_NON_CREDENTIAL_FIELDS: Final = frozenset(
+_CREDENTIAL_FIELDS: Final = frozenset(
     {
-        "api_base",
-        "api_version",
-        "region_name",
-        "aws_region_name",
-        "bucket_name",
-        "gcs_bucket_name",
-        "vertex_project",
-        "vertex_location",
-        "tenant_id",
-        "client_id",
-        "azure_scope",
-        "azure_username",
-        "aws_session_name",
+        "api_key",
+        "anthropic_identity_token",
+        "anthropic_identity_token_file",
+        "anthropic_issuer_signing_key_ref",
+        "anthropic_keycloak_client_secret_ref",
+        "aws_access_key_id",
+        "aws_batch_role_arn",
+        "aws_profile_name",
+        "aws_role_name",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "aws_web_identity_token",
+        "azure_ad_token",
+        "azure_password",
+        "client_secret",
+        "github_copilot_app_private_key",
+        "github_copilot_app_private_key_ref",
+        "openai_identity_provider_id",
+        "openai_identity_token_file",
+        "openai_service_account_id",
+        "s3_access_key_id",
+        "s3_secret_access_key",
+        "vertex_credentials",
+        "vertex_ai_credentials",
     }
 )
 
 
 def carries_credential_field(params: Mapping[str, object]) -> bool:
-    from litellm.types.router import CredentialLiteLLMParams
-
     return any(
         value is not None and not (isinstance(value, str) and not value.strip())
-        for value in map(params.get, CredentialLiteLLMParams.model_fields.keys() - _NON_CREDENTIAL_FIELDS)
+        for value in map(params.get, _CREDENTIAL_FIELDS)
     )
 
 
@@ -1305,10 +1314,8 @@ def raise_if_provider_access_denied(
 
     if general_settings.get("apply_key_models_to_model_less_routes", True) is False or llm_router is None:  # pyright: ignore[reportUnknownMemberType]  # untyped settings
         return
-    api_key: Final = data.get("api_key")
     has_request_credentials: Final = (
-        (isinstance(api_key, str) and bool(api_key.strip()))
-        or _named_credential_carries_credential_field(data)
+        carries_credential_field(data) or _named_credential_carries_credential_field(data)
     )
     if has_request_credentials or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
@@ -1349,7 +1356,9 @@ async def apply_team_provider_credentials(
     """
     credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
     if credentials is None:
-        if not carries_credential_field(files_settings):
+        if not carries_credential_field(files_settings) and not _named_credential_carries_credential_field(
+            files_settings
+        ):
             raise_if_provider_access_denied(
                 data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
                 llm_router,

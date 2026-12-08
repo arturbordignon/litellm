@@ -1083,6 +1083,14 @@ async def _route_request_single_attempt(
             data["config"] = data.pop("generationConfig")
     if "api_key" in data or "api_base" in data:
         if llm_router is not None:
+            _require_provider_access_when_model_less(
+                data,  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
+                llm_router,
+                user_api_key_dict,
+                litellm.LlmProviders.ANTHROPIC.value
+                if route_type in ("acreate_skill", "alist_skills", "aget_skill", "adelete_skill")
+                else litellm.LlmProviders.OPENAI.value,
+            )
             return _named_endpoint(llm_router, route_type)(**data)
         else:
             return direct_litellm_endpoint()(**direct_litellm_kwargs())
