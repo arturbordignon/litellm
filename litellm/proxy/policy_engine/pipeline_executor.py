@@ -9,7 +9,7 @@ import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -398,16 +398,19 @@ _PAYLOAD_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _PAYLOAD_LIST: Final = TypeAdapter(list[object])
 
 
+_CarryItem: TypeAlias = tuple[object, object, object, Callable[[object], None]]
+
+
 def _carry_scan_changes(before: object, after: object, target: object) -> object:
     """Apply what a scan changed, from `before` to `after`, at the same place in `target`."""
     from collections import deque
+    from functools import partial
 
     root: Final[list[object]] = [target]  # mutable-ok: single-slot output cell for iterative merge
-    root_container: Final[object] = root
-    root_slot: Final[str | int] = 0
-    stack: Final = deque([(before, after, target, root_container, root_slot)])
+    first: Final[_CarryItem] = (before, after, target, partial(root.__setitem__, 0))
+    stack: Final[deque[_CarryItem]] = deque([first])  # mutable-ok: iterative worklist stack
     while stack:
-        cur_before, cur_after, cur_target, container, slot = stack.pop()
+        cur_before, cur_after, cur_target, assign = stack.pop()
         if cur_before == cur_after:
             value: object = cur_target
         elif cur_target == cur_before:
@@ -422,7 +425,7 @@ def _carry_scan_changes(before: object, after: object, target: object) -> object
             for key, new_val in new.items():
                 if old.get(key) != new_val and (key in current or key not in old):
                     if key in current:
-                        stack.append((old.get(key), new_val, current[key], merged, key))
+                        stack.append((old.get(key), new_val, current[key], partial(merged.__setitem__, key)))
                     else:
                         merged[key] = new_val
             value = merged
@@ -433,17 +436,13 @@ def _carry_scan_changes(before: object, after: object, target: object) -> object
             if len(olds) == len(news) == len(currents):
                 updated_list: list[object] = list(currents)  # mutable-ok: populated by child worklist items
                 for idx, (old_item, new_item, current_item) in enumerate(zip(olds, news, currents, strict=True)):
-                    stack.append((old_item, new_item, current_item, updated_list, idx))
+                    stack.append((old_item, new_item, current_item, partial(updated_list.__setitem__, idx)))
                 value = updated_list
             else:
                 value = cur_target  # pyright: ignore[reportUnknownVariableType]  # the failed list check leaves cur_target as list[Unknown]
         else:
             value = cur_target
-        if isinstance(container, dict) and isinstance(slot, str):
-            container[slot] = value
-            continue
-        if isinstance(container, list) and isinstance(slot, int):
-            container[slot] = value
+        assign(value)
     return root[0]
 
 
