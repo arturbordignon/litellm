@@ -93,8 +93,8 @@ _INLINED_IMAGE_PART_TYPE: Final = MappingProxyType(
         CallTypes.completion.value: "image_url",
         CallTypes.acompletion.value: "image_url",
         CallTypes.anthropic_messages.value: "image",
-        CallTypes.aresponses.value: "image_url",
-        CallTypes.responses.value: "image_url",
+        CallTypes.aresponses.value: frozenset({"image_url", "input_image"}),
+        CallTypes.responses.value: frozenset({"image_url", "input_image"}),
     }
 )
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)

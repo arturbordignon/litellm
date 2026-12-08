@@ -442,7 +442,7 @@ async def async_serves_pdf(url: str, timeout: float = NON_LLM_CONNECTION_TIMEOUT
 
 
 def _parse_remote_image(fields: Mapping[str, object]) -> _RemoteImage | None:
-    if fields.get("type") != "image_url":
+    if fields.get("type") not in ("image_url", "input_image"):
         return None
     image_url: Final = fields.get("image_url")
     image_url_fields: Final = _as_mapping(image_url)
@@ -471,8 +471,8 @@ def _parse_remote_part(part: object) -> _RemoteImage | _RemoteFile | _RemoteSour
 
 def _remote_media(remote: _RemoteImage | _RemoteFile | _RemoteSource) -> RemoteMedia:
     match remote:
-        case _RemoteImage(_, image_url, url):
-            return RemoteMedia(url, image_url if image_url is not None else _NO_FIELDS, "image_url")
+        case _RemoteImage(part, image_url, url):
+            return RemoteMedia(url, image_url if image_url is not None else _NO_FIELDS, str(part.get("type")))
         case _RemoteFile(_, file, url):
             return RemoteMedia(url, file, "file")
         case _RemoteSource(part, source, url):
@@ -723,7 +723,6 @@ async def async_format_pdf_links(
     return _with_pdf_formats(messages, zip(links, verdicts, strict=True), should_probe)
 
 
-
 def _tool_result(part: object) -> Mapping[str, object] | None:
     fields: Final = _as_mapping(part)
     return fields if fields is not None and fields.get("type") == "tool_result" else None
@@ -749,12 +748,13 @@ def _inline_tool_results(
 
 async def async_inline_remote_images(
     messages: list[AllMessageValues],  # mutable-ok: the request body carries messages as a list
-    part_type: str,
+    part_type: str | frozenset[str],
 ) -> list[AllMessageValues]:  # mutable-ok: the request body carries messages as a list
     """Download each distinct remote URL of `part_type` once, top level and inside `tool_result` blocks, and inline it."""
+    allowed_types: Final = frozenset((part_type,)) if isinstance(part_type, str) else part_type
 
     def should_inline(media: RemoteMedia) -> bool:
-        return media.part_type == part_type
+        return media.part_type in allowed_types
 
     remote_urls: Final = _remote_urls_to_inline((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
     if not remote_urls:

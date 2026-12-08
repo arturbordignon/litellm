@@ -410,9 +410,9 @@ def _carry_scan_changes(before: object, after: object, target: object) -> object
         current: Final = _PAYLOAD_MAPPING.validate_python(target)
         kept: Final = {key: value for key, value in current.items() if key not in old or key in new}
         changed: Final = {
-            key: _carry_scan_changes(old.get(key), value, current.get(key))
+            key: _carry_scan_changes(old.get(key), value, current[key]) if key in current else value
             for key, value in new.items()
-            if old.get(key) != value
+            if old.get(key) != value and (key in current or key not in old)
         }
         return {**kept, **changed}
     if isinstance(before, list) and isinstance(after, list) and isinstance(target, list):
