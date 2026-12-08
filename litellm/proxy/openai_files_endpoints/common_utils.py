@@ -1294,8 +1294,7 @@ _CREDENTIAL_FIELDS: Final = _REQUEST_SECRET_FIELDS | frozenset(
 
 def _has_non_empty_field(params: Mapping[str, object], fields: frozenset[str]) -> bool:
     return any(
-        value is not None and not (isinstance(value, str) and not value.strip())
-        for value in map(params.get, fields)
+        value is not None and not (isinstance(value, str) and not value.strip()) for value in map(params.get, fields)
     )
 
 
