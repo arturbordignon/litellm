@@ -6780,6 +6780,23 @@ class ProxyConfig:
         "NO_PROXY",
         "no_proxy",
     }
+    _DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR: Final = "LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES"
+    _DB_AWS_ENDPOINT_OVERRIDES_ALLOWED: Final = str_to_bool(os.getenv(_DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR)) is True
+    _DB_BLOCKED_ENV_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ENDPOINT_URL_STS",
+            "AWS_STS_ENDPOINT",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            _DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+        }
+    )
+
+    @classmethod
+    def _is_blocked_db_env_key(cls, key: str) -> bool:
+        return key.upper() in cls._DB_BLOCKED_ENV_KEYS and not cls._DB_AWS_ENDPOINT_OVERRIDES_ALLOWED
 
     def _load_environment_variables(self, config: dict):
         ## ENVIRONMENT VARIABLES
@@ -8301,7 +8318,15 @@ class ProxyConfig:
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
                 if decrypted_value is not None:
-                    os.environ[k] = decrypted_value
+                    if isinstance(k, str) and self._is_blocked_db_env_key(k):
+                        verbose_proxy_logger.warning(
+                            "Not applying environment variable %s stored in the database. Set it in the config file or "
+                            "process environment, or set %s=true in the process environment",
+                            k,
+                            self._DB_AWS_ENDPOINT_OVERRIDES_ENV_VAR,
+                        )
+                    else:
+                        os.environ[k] = decrypted_value
                     decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
@@ -8834,7 +8859,10 @@ class ProxyConfig:
         decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
             self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
         )
-        applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
+        appliable: Final = {
+            key: stored for key, stored in decrypted.items() if not self._is_blocked_db_env_key(key)
+        }
+        applied: Final = {**appliable, **{key.upper(): decrypted_value for key, decrypted_value in appliable.items()}}
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
