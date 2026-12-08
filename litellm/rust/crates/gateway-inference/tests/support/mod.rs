@@ -87,8 +87,10 @@ pub fn app_with_secrets(
         dynamic,
     )
     .unwrap();
-    let mut general_settings = litellm_config::GeneralSettings::default();
-    general_settings.allow_client_side_credentials = true;
+    let general_settings = litellm_config::GeneralSettings {
+        allow_client_side_credentials: true,
+        ..Default::default()
+    };
     let gateway = Gateway::new(
         resources,
         http,
