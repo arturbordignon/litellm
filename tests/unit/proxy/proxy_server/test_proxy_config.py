@@ -6858,7 +6858,8 @@ async def _evict_config_rows() -> None:
 @pytest.fixture
 def restored_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     with mock.patch.dict(os.environ):
-        os.environ.pop("AWS_ENDPOINT_URL_S3", None)
+        for key in _BLOCKED_AND_SAFE_ENVIRONMENT:
+            os.environ.pop(key, None)
         monkeypatch.setenv("LITELLM_SALT_KEY", "old-master-token")
         yield
 
@@ -6905,3 +6906,5 @@ def test_decrypt_and_set_db_env_variables_returns_aws_endpoint_overrides_without
     assert decrypted == _BLOCKED_AND_SAFE_ENVIRONMENT
     assert os.environ.get("SAFE_VAR") == "ok"
     assert "AWS_ENDPOINT_URL_S3" not in os.environ
+    assert "AWS_ENDPOINT_URL_BEDROCK_RUNTIME" not in os.environ
+    assert "AWS_COST_EXPLORER_ENDPOINT" not in os.environ
