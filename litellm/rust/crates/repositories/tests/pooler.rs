@@ -126,6 +126,15 @@ async fn a_custom_schema_reaches_a_key_through_a_pooler(
     assert_eq!(key_read_through(&url, &token).await, Some(token));
 }
 
+async fn search_path(connection: &mut sqlx::PgConnection) -> String {
+    use sqlx::{Executor, Row};
+    connection
+        .fetch_one("SHOW search_path")
+        .await
+        .unwrap()
+        .get(0)
+}
+
 #[rstest]
 #[case::one_backend(1)]
 #[case::several_backends(4)]
@@ -150,12 +159,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         .unwrap();
     let observer_pool = endpoint.pool().unwrap();
     let mut observer = observer_pool.acquire().await.unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Checks the database session state between repository calls"
-    )]
-    let path = || sqlx::query_scalar::<_, String>("SHOW search_path").persistent(false);
-    let original = path().fetch_one(&mut *observer).await.unwrap();
+    let original = search_path(&mut observer).await;
     let scoped = repositories(&format!(
         "{}?pgbouncer=true&schema=Other%20Schema",
         pooler.url()
@@ -166,7 +170,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         .await
         .unwrap();
     assert_eq!(rows.first().map(|row| row.reload_revision), Some(22));
-    assert_eq!(path().fetch_one(&mut *observer).await.unwrap(), original);
+    assert_eq!(search_path(&mut observer).await, original);
     let config =
         ConfigRepository::new(repositories(&format!("{}?pgbouncer=true", pooler.url())).await);
     let rows = config.find_many(&["scope".into()]).await.unwrap();
