@@ -411,8 +411,9 @@ def _carry_scan_changes(before: object, after: object, target: object) -> object
     stack: Final[deque[_CarryItem]] = deque([first])  # mutable-ok: iterative worklist stack
     while stack:
         cur_before, cur_after, cur_target, assign = stack.pop()
+        value: object
         if cur_before == cur_after:
-            value: object = cur_target
+            value = cur_target
         elif cur_target == cur_before:
             value = cur_after
         elif isinstance(cur_before, Mapping) and isinstance(cur_after, Mapping) and isinstance(cur_target, Mapping):
