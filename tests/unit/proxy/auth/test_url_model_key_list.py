@@ -190,7 +190,7 @@ async def test_jwt_auth_checks_url_model_when_it_differs_from_body_model(
         {"model": "allowed-body-model"},
         None,
     )
-    assert checked_models == ["allowed-body-model", "forbidden-url-model"]
+    assert checked_models == ["forbidden-url-model"]
     assert outcome.denial == "denied"
 
     allowed_http_request: Final = _fake_request(

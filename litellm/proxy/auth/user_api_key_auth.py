@@ -2334,19 +2334,11 @@ async def _core_outcome(
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
             resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
             jwt_url_model: Final = dispatched_url_model(request, request_data.get("model"))
-            if resolved.model is None and jwt_url_model is not None:
+            if jwt_url_model is not None and resolved.model != jwt_url_model.target:
                 return await core.drive(
                     RustAuth.authenticate_jwt(replace(resolved, model=jwt_url_model.target), settings), host
                 )
-            outcome: Final = await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
-            if outcome.denial is not None:
-                return outcome
-            if jwt_url_model is not None and resolved.model != jwt_url_model.target:
-                url_request: Final = replace(resolved, model=jwt_url_model.target)
-                url_outcome: Final = await core.drive(RustAuth.authenticate_jwt(url_request, settings), host)
-                if url_outcome.denial is not None:
-                    return url_outcome
-            return outcome
+            return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")
 
