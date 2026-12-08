@@ -63,24 +63,22 @@ impl LibpqTls {
 /// `url` with its credentials encoded for libpq, its query cut down to the keys libpq reads, and its TLS
 /// keys written again as `LibpqTls` from the `Tls` the url means. A url that carries `sslkey` already speaks
 /// libpq's client certificate dialect and keeps its TLS keys. A host `urlsplit` refuses is refused, since
-/// libpq would echo the whole url, password included. `tls_offered(host, port)` asks the server whether it
-/// offers TLS, and is called only for a url that verifies if TLS is offered.
+/// libpq would echo the whole url, password included. libpq reads a `#` as part of the query, so the fragment
+/// is dropped. A keyword connection string is libpq's own format and is left as written.
+/// `tls_offered(host, port)` asks the server whether it offers TLS, and is called only for a url that
+/// verifies if TLS is offered.
 pub fn libpq_url(
     url: &str,
     tls_offered: impl FnOnce(&str, u16) -> bool,
 ) -> Result<String, InvalidIpv6Url> {
+    if !url.contains("://") {
+        return Ok(url.to_owned());
+    }
     let parts = DatabaseUrl::parse(url);
     parts.check_host()?;
     let head = canonical_head(&parts.head);
-    let fragment = parts
-        .fragment
-        .map(|fragment| format!("#{fragment}"))
-        .unwrap_or_default();
     let Some(query) = parts.query else {
-        return Ok(match head == parts.head {
-            true => url.to_owned(),
-            false => format!("{head}{fragment}"),
-        });
+        return Ok(head);
     };
     let client_certificate = query.get(Key::Sslkey).is_some();
     let kept = query
@@ -104,7 +102,7 @@ pub fn libpq_url(
         true => String::new(),
         false => format!("?{}", query.join("&")),
     };
-    Ok(format!("{head}{query}{fragment}"))
+    Ok(format!("{head}{query}"))
 }
 
 fn canonical_head(head: &str) -> String {
@@ -154,7 +152,7 @@ mod tests {
     #[rstest]
     #[case::quaint_keys_dropped_and_libpq_keys_kept(
         "postgresql://u@pooler:6543/db?schema=tenant&pgbouncer=true&connection_limit=5&connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000",
-        "postgresql://u@pooler:6543/db?connect_timeout=3&options=-c%20statement_timeout%3D5000"
+        "postgresql://u@pooler:6543/db?connect_timeout=3&channel_binding=require&options=-c%20statement_timeout%3D5000"
     )]
     #[case::an_unverified_mode_is_passed_on_as_written(
         "postgresql://writer/db?sslmode=allow",
@@ -204,13 +202,13 @@ mod tests {
         "postgresql://writer/db?sslmode=verify-ca&sslcert=/ca.pem&sslaccept=strict",
         "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-ca"
     )]
-    #[case::the_fragment_is_kept(
-        "postgresql://writer/db?sslmode=require&sslaccept=strict&sslcert=/ca.pem#tag",
-        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full#tag"
+    #[case::a_fragment_cannot_add_libpq_keys(
+        "postgresql://writer/db?sslmode=require&sslaccept=strict&sslcert=/ca.pem#tag&sslmode=disable&host=other",
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
-    #[case::a_query_left_empty_is_dropped_before_the_fragment(
-        "postgresql://writer/db?schema=x#frag",
-        "postgresql://writer/db#frag"
+    #[case::the_fragment_of_a_url_without_a_query_is_dropped(
+        "postgresql://writer/db#frag",
+        "postgresql://writer/db"
     )]
     #[case::a_trailing_newline_is_not_part_of_the_query(
         "postgresql://writer/db?sslmode=require\n",
@@ -228,7 +226,6 @@ mod tests {
         "POSTGRES://u@writer/db?connect_timeout=3",
         "postgres://u@writer/db?connect_timeout=3"
     )]
-    #[case::an_empty_query_is_left_alone("postgresql://writer/db?", "postgresql://writer/db?")]
     #[case::a_libpq_root_cert_verifies_what_quaint_verifies(
         "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem",
         "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
@@ -399,5 +396,13 @@ mod tests {
     #[case::no_check("postgresql://writer/db?sslmode=prefer")]
     fn a_url_that_settles_tls_asks_the_server_nothing(#[case] url: &str) {
         libpq_url(url, |_, _| panic!("asked the server for {url}")).unwrap();
+    }
+
+    #[rstest]
+    #[case::separated_by_a_newline("application_name=check\nsslmode=verify-full")]
+    #[case::separated_by_a_tab("host=writer\tsslmode=require")]
+    #[case::with_a_question_mark_in_a_value("host=writer options=a?b")]
+    fn a_keyword_connection_string_is_left_to_libpq(#[case] conninfo: &str) {
+        assert_eq!(libpq_url(conninfo, offers_tls).unwrap(), conninfo);
     }
 }
