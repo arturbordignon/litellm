@@ -5970,6 +5970,7 @@ class ProxyConfig:
         self._last_cleanup_schedule_attempt: tuple[object, ...] | None = None
         self._cleanup_reschedule_failed: bool = False
         self._warned_db_mcp_stdio_flag_ignored: bool = False
+        self._warned_db_google_executable_ignored: bool = False
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
@@ -8278,6 +8279,22 @@ class ProxyConfig:
 
     _encrypt_env_variables = encrypt_env_variables
 
+    _GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR: Final = "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+    _ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR: Final = "LITELLM_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS"
+    _DB_GOOGLE_EXECUTABLE_BLOCKED_KEYS: Final[frozenset[str]] = frozenset(
+        {
+            _GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR,
+            _ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR,
+        }
+    )
+    _DB_GOOGLE_EXECUTABLE_ALLOWED: Final = (
+        str_to_bool(os.getenv(_ALLOW_DB_GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR)) is True
+    )
+
+    @classmethod
+    def _is_blocked_db_google_executable_key(cls, key: str) -> bool:
+        return key.upper() in cls._DB_GOOGLE_EXECUTABLE_BLOCKED_KEYS and not cls._DB_GOOGLE_EXECUTABLE_ALLOWED
+
     def decrypt_and_set_db_env_variables(
         self, environment_variables: dict, return_original_value: bool = False
     ) -> dict[str, object]:
@@ -8297,6 +8314,14 @@ class ProxyConfig:
                         MCP_STDIO_ENABLED_ENV_VAR,
                     )
                     self._warned_db_mcp_stdio_flag_ignored = True
+                continue
+            if isinstance(k, str) and self._is_blocked_db_google_executable_key(k):
+                if not self._warned_db_google_executable_ignored:
+                    verbose_proxy_logger.warning(
+                        "Ignoring %s stored in the database. Set it in the proxy's environment instead",
+                        self._GOOGLE_EXECUTABLE_CREDENTIALS_ENV_VAR,
+                    )
+                    self._warned_db_google_executable_ignored = True
                 continue
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
