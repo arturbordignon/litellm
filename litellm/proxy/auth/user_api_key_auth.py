@@ -2339,9 +2339,7 @@ async def _core_outcome(
             jwt_url_model: Final = dispatched_url_model(request, request_data.get("model"))
             if jwt_url_model is not None and resolved.model != jwt_url_model.name:
                 url_request: Final = replace(resolved, model=jwt_url_model.name)
-                url_outcome: Final = await core.drive(RustAuth.authenticate_jwt(url_request, settings), host)
-                if url_outcome.denial is not None:
-                    return url_outcome
+                return await core.drive(RustAuth.authenticate_jwt(url_request, settings), host)
             return outcome
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")

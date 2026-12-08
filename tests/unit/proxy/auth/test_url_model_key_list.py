@@ -155,7 +155,10 @@ async def test_jwt_auth_checks_url_model_when_it_differs_from_body_model(
         return req.model
 
     async def fake_drive(step: object, _host: object) -> SimpleNamespace:
-        return SimpleNamespace(denial="denied" if step == "forbidden-url-model" else None)
+        return SimpleNamespace(
+            denial="denied" if step == "forbidden-url-model" else None,
+            selected_model=step,
+        )
 
     monkeypatch.setattr(auth_mod.RustAuth, "authenticate_jwt", staticmethod(fake_authenticate_jwt))
     monkeypatch.setattr(core, "drive", fake_drive)
@@ -189,3 +192,28 @@ async def test_jwt_auth_checks_url_model_when_it_differs_from_body_model(
     )
     assert checked_models == ["allowed-body-model", "forbidden-url-model"]
     assert outcome.denial == "denied"
+
+    allowed_http_request: Final = _fake_request(
+        endpoint=chat_completion,
+        path_params={"model": "allowed-url-model"},
+        param_convertors={"model": object()},
+    )
+    allowed_req: Final = core.request(
+        "fake-jwt",
+        "/openai/deployments/allowed-url-model/chat/completions",
+        "POST",
+        headers={},
+        model=None,
+    )
+    allowed_outcome: Final = await _core_outcome(
+        RustPlan.Jwt,
+        allowed_req,
+        "fake-jwt",
+        MagicMock(),
+        MagicMock(),
+        allowed_http_request,  # type: ignore[arg-type]
+        {"model": "allowed-body-model"},
+        None,
+    )
+    assert allowed_outcome.denial is None
+    assert allowed_outcome.selected_model == "allowed-url-model"
