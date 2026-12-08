@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
-use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL, interpret};
+use litellm_db_resolve::{
+    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
+};
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
 use litellm_repositories::{
     ConfigRepository, Database, GatewayRequestCount, GatewayRequestRepository, KeyRepository, Side,
@@ -25,6 +27,7 @@ fn host_overlay() -> Overlay {
         limits: Limits {
             max_connections: Rule::OverUrl(2),
             acquire_timeout: Rule::UnderUrl(Some(10.0)),
+            connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
             idle_timeout: Rule::UnderUrl(None),
             socket_timeout: Rule::UnderUrl(None),
         },
