@@ -65,10 +65,10 @@ def guard_model(monkeypatch: pytest.MonkeyPatch) -> _FakeGuard:
     return fake
 
 
-async def _moderate(data: dict[str, object]) -> dict[str, object]:
+async def _moderate(data: Mapping[str, object]) -> dict[str, object]:
     hook: Final = _ENTERPRISE_LlamaGuard(model_name=f"{_PROVIDER}/guard")
     return await hook.async_moderation_hook(
-        data=data, user_api_key_dict=UserAPIKeyAuth(api_key="test-api-key"), call_type="acompletion"
+        data=dict(data), user_api_key_dict=UserAPIKeyAuth(api_key="test-api-key"), call_type="acompletion"
     )
 
 
