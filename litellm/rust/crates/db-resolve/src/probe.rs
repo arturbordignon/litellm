@@ -10,7 +10,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 const REFUSED: u8 = b'N';
 
-pub(crate) async fn server_offers_tls(host: &str, port: u16) -> bool {
+/// Whether the server at `host:port` answers a Postgres `SSLRequest` with anything but a refusal. A server
+/// that cannot be reached counts as offering TLS, so the connection fails closed.
+pub async fn server_offers_tls(host: &str, port: u16) -> bool {
     timeout(TIMEOUT, tls_reply(host, port)).await.ok().flatten() != Some(REFUSED)
 }
 

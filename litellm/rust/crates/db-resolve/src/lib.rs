@@ -19,6 +19,7 @@ pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use libpq::libpq_url;
 pub use location::{REPLICA_URL, WRITER_URL};
+pub use probe::server_offers_tls;
 pub use quaint::{QuaintUrl, RootCert, quaint_url};
 
 use location::Location;

@@ -1,23 +1,74 @@
-//! The url a libpq client such as psycopg connects with, for the url quaint connects with. libpq reads
-//! `sslcert` as a client certificate where quaint reads it as the CA, and refuses quaint's own keys.
+//! The url a libpq client such as psycopg connects with, for a url in either format. libpq reads `sslcert`
+//! as a client certificate where quaint reads it as the CA, and refuses quaint's own keys.
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 
 use crate::{
-    database_url::{DatabaseUrl, InvalidIpv6Url, UNRESERVED},
+    database_url::{DatabaseUrl, InvalidIpv6Url, UNRESERVED, server},
     query::{Key, SslModeText},
-    tls::SslAccept,
+    tls::{Encryption, Roots, Tls, Verify},
 };
 
-/// `url` with its credentials encoded for libpq, its query cut down to the keys libpq reads, and quaint's
-/// CA moved back to `sslrootcert`. quaint verifies chain and hostname under any `sslaccept` but
-/// `accept_invalid_certs`, which libpq does only in `verify-full`, so that is the mode a verifying url
-/// gets unless it disables TLS. Without verification the CA is dropped and `sslmode` is kept as written.
-/// A libpq `sslrootcert` under a mode that does not verify gets `verify-full` too, since the rewrite for
-/// quaint makes quaint check chain and hostname for it. A url that carries `sslkey` already speaks libpq's
-/// client certificate dialect and keeps its TLS keys. A host `urlsplit` refuses is refused, since libpq
-/// would echo the whole url, password included.
-pub fn libpq_url(url: &str) -> Result<String, InvalidIpv6Url> {
+/// The TLS keys libpq reads, written from the `Tls` a url means so that a libpq client verifies what quaint
+/// and the Rust pool verify.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LibpqTls {
+    sslrootcert: Option<Roots>,
+    sslmode: Option<String>,
+}
+
+impl LibpqTls {
+    /// libpq has no verify-if-offered mode, so a check under `prefer` pins what the server answered, as the
+    /// pool does: the verifying mode when it offers TLS and `disable` when it does not. A check against the
+    /// system roots is `verify-full`, the only mode libpq allows them under. Without a check and without
+    /// required TLS the mode is passed on as `written`, so `allow` keeps its meaning.
+    fn of(tls: Tls, written: Option<&str>, tls_offered: bool) -> Self {
+        let mode = |mode: SslModeText| Some(mode.to_string());
+        let disabled = || Self {
+            sslrootcert: None,
+            sslmode: mode(SslModeText::Disable),
+        };
+        match (tls.encryption, tls.verify) {
+            (Encryption::Off, _) => disabled(),
+            (Encryption::IfOffered, Some(_)) if !tls_offered => disabled(),
+            (_, Some(Verify { check, roots })) => Self {
+                sslmode: mode(match roots {
+                    Roots::File(_) => check.into(),
+                    Roots::System => SslModeText::VerifyFull,
+                }),
+                sslrootcert: Some(roots),
+            },
+            (Encryption::Required, None) => Self {
+                sslrootcert: None,
+                sslmode: mode(SslModeText::Require),
+            },
+            (Encryption::IfOffered, None) => Self {
+                sslrootcert: None,
+                sslmode: written.map(str::to_owned),
+            },
+        }
+    }
+
+    fn pairs(self) -> impl Iterator<Item = (Key, String)> {
+        let sslrootcert = self.sslrootcert.map(|roots| roots.to_string());
+        [
+            (Key::Sslrootcert, sslrootcert),
+            (Key::Sslmode, self.sslmode),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+    }
+}
+
+/// `url` with its credentials encoded for libpq, its query cut down to the keys libpq reads, and its TLS
+/// keys written again as `LibpqTls` from the `Tls` the url means. A url that carries `sslkey` already speaks
+/// libpq's client certificate dialect and keeps its TLS keys. A host `urlsplit` refuses is refused, since
+/// libpq would echo the whole url, password included. `tls_offered(host, port)` asks the server whether it
+/// offers TLS, and is called only for a url that verifies if TLS is offered.
+pub fn libpq_url(
+    url: &str,
+    tls_offered: impl FnOnce(&str, u16) -> bool,
+) -> Result<String, InvalidIpv6Url> {
     let parts = DatabaseUrl::parse(url);
     parts.check_host()?;
     let head = canonical_head(&parts.head);
@@ -31,78 +82,29 @@ pub fn libpq_url(url: &str) -> Result<String, InvalidIpv6Url> {
             false => format!("{head}{fragment}"),
         });
     };
-    let pairs: Vec<(Option<Key>, &str)> = query
+    let client_certificate = query.get(Key::Sslkey).is_some();
+    let kept = query
         .pairs()
         .filter(|(_, value)| !value.is_empty())
-        .map(|(name, value)| (name.parse().ok(), value))
-        .collect();
-    let sslaccept = pairs
-        .iter()
-        .find(|(key, _)| *key == Some(Key::Sslaccept))
-        .map(|(_, value)| *value);
-    let kept = pairs
-        .iter()
-        .filter_map(|(key, value)| Some(((*key)?, (*value).to_owned())))
-        .filter(|(key, _)| key.read_by_libpq())
-        .collect();
-    let query: Vec<String> = libpq_tls(kept, sslaccept)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", quote(value)))
+        .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value.to_owned())))
+        .filter(|(key, _)| key.read_by_libpq() && (client_certificate || !key.spells_tls()));
+    let tls = (!client_certificate).then(|| {
+        let tls = Tls::read(&query);
+        let offered = !tls.needs_probe() || {
+            let (host, port) = server(&parts.head);
+            tls_offered(&host, port)
+        };
+        LibpqTls::of(tls, query.get(Key::Sslmode), offered)
+    });
+    let query: Vec<String> = kept
+        .chain(tls.into_iter().flat_map(LibpqTls::pairs))
+        .map(|(key, value)| format!("{key}={}", quote(&value)))
         .collect();
     let query = match query.is_empty() {
         true => String::new(),
         false => format!("?{}", query.join("&")),
     };
     Ok(format!("{head}{query}{fragment}"))
-}
-
-fn libpq_tls(pairs: Vec<(Key, String)>, sslaccept: Option<&str>) -> Vec<(Key, String)> {
-    let has = |wanted: Key| pairs.iter().any(|(key, _)| *key == wanted);
-    if has(Key::Sslkey) {
-        return pairs;
-    }
-    let sslmode = pairs
-        .iter()
-        .find(|(key, _)| *key == Key::Sslmode)
-        .map(|(_, value)| value.clone());
-    let mode: Option<SslModeText> = sslmode.as_deref().and_then(|mode| mode.parse().ok());
-    let accepts_any = sslaccept.map(str::parse) == Some(Ok(SslAccept::AcceptInvalidCerts));
-    if !has(Key::Sslcert) {
-        let settled = accepts_any
-            || matches!(
-                mode,
-                Some(SslModeText::VerifyCa | SslModeText::VerifyFull | SslModeText::Disable)
-            );
-        if !has(Key::Sslrootcert) || settled {
-            return pairs;
-        }
-        return pairs
-            .into_iter()
-            .filter(|(key, _)| *key != Key::Sslmode)
-            .chain([verify_full()])
-            .collect();
-    }
-    let rest = pairs
-        .iter()
-        .filter(|(key, _)| !matches!(key, Key::Sslcert | Key::Sslmode))
-        .cloned();
-    if sslaccept.is_none() || accepts_any || mode == Some(SslModeText::Disable) {
-        return rest
-            .chain(sslmode.map(|mode| (Key::Sslmode, mode)))
-            .collect();
-    }
-    let root_certs = pairs
-        .iter()
-        .filter(|(key, _)| *key == Key::Sslcert && !has(Key::Sslrootcert))
-        .map(|(_, path)| (Key::Sslrootcert, path.clone()));
-    rest.chain(root_certs).chain([verify_full()]).collect()
-}
-
-fn verify_full() -> (Key, String) {
-    (
-        Key::Sslmode,
-        <&str>::from(SslModeText::VerifyFull).to_owned(),
-    )
 }
 
 fn canonical_head(head: &str) -> String {
@@ -133,7 +135,21 @@ fn quote(text: &str) -> String {
 mod tests {
     use rstest::rstest;
 
+    use std::path::PathBuf;
+
+    use litellm_db::SslMode;
+    use url::Url;
+
     use super::libpq_url;
+    use crate::{query::Query, tls::Tls};
+
+    fn ssl(url: &str, tls_offered: bool) -> (SslMode, Option<PathBuf>) {
+        Tls::read(&Query::from_url(&Url::parse(url).unwrap())).ssl(tls_offered)
+    }
+
+    fn offers_tls(_host: &str, _port: u16) -> bool {
+        true
+    }
 
     #[rstest]
     #[case::quaint_keys_dropped_and_libpq_keys_kept(
@@ -168,13 +184,25 @@ mod tests {
         "postgresql://writer/db?sslmode=prefer&sslaccept=strict&sslcert=/ca.pem",
         "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
-    #[case::an_explicit_root_cert_wins_over_the_quaint_ca(
+    #[case::the_quaint_ca_wins_over_a_libpq_root_cert_as_it_does_for_quaint(
         "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslcert=/pinned.pem&sslaccept=strict",
-        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
+        "postgresql://writer/db?sslrootcert=%2Fpinned.pem&sslmode=verify-full"
     )]
-    #[case::every_quaint_ca_becomes_a_root_cert(
+    #[case::the_last_quaint_ca_is_the_one_read(
         "postgresql://writer/db?sslcert=/a.pem&sslcert=/b.pem&sslaccept=strict",
-        "postgresql://writer/db?sslrootcert=%2Fa.pem&sslrootcert=%2Fb.pem&sslmode=verify-full"
+        "postgresql://writer/db?sslrootcert=%2Fb.pem&sslmode=verify-full"
+    )]
+    #[case::strict_without_a_ca_trusts_the_system_roots(
+        "postgresql://writer/db?sslmode=require&sslaccept=strict",
+        "postgresql://writer/db?sslrootcert=system&sslmode=verify-full"
+    )]
+    #[case::the_system_roots_stay_the_system_roots(
+        "postgresql://writer/db?sslmode=verify-full&sslrootcert=system",
+        "postgresql://writer/db?sslrootcert=system&sslmode=verify-full"
+    )]
+    #[case::a_chain_only_check_with_the_quaint_ca_stays_chain_only(
+        "postgresql://writer/db?sslmode=verify-ca&sslcert=/ca.pem&sslaccept=strict",
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-ca"
     )]
     #[case::the_fragment_is_kept(
         "postgresql://writer/db?sslmode=require&sslaccept=strict&sslcert=/ca.pem#tag",
@@ -211,11 +239,11 @@ mod tests {
     )]
     #[case::a_libpq_verify_ca_stays_chain_only(
         "postgresql://writer/db?sslmode=verify-ca&sslrootcert=/ca.pem",
-        "postgresql://writer/db?sslmode=verify-ca&sslrootcert=%2Fca.pem"
+        "postgresql://writer/db?sslrootcert=%2Fca.pem&sslmode=verify-ca"
     )]
-    #[case::a_libpq_root_cert_under_accept_invalid_certs_is_left_alone(
+    #[case::accept_invalid_certs_checks_nothing_as_it_does_for_quaint(
         "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslaccept=accept_invalid_certs",
-        "postgresql://writer/db?sslmode=require&sslrootcert=%2Fca.pem"
+        "postgresql://writer/db?sslmode=require"
     )]
     #[case::a_client_certificate_url_is_left_to_libpq(
         "postgresql://writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key",
@@ -230,14 +258,14 @@ mod tests {
         "postgresql://writer@[fe80::1%25eth0]/db"
     )]
     fn a_quaint_url_becomes_the_url_libpq_reads(#[case] url: &str, #[case] expected: &str) {
-        assert_eq!(libpq_url(url).unwrap(), expected);
+        assert_eq!(libpq_url(url, offers_tls).unwrap(), expected);
     }
 
     #[rstest]
     fn an_empty_password_keeps_its_separator() {
         let url = format!("postgresql://{}@writer/db", ["u", ""].join(":"));
 
-        assert_eq!(libpq_url(&url).unwrap(), url);
+        assert_eq!(libpq_url(&url, offers_tls).unwrap(), url);
     }
 
     #[rstest]
@@ -248,7 +276,7 @@ mod tests {
         };
 
         assert_eq!(
-            libpq_url(&url(&["wr ong", "'p%zw"].concat())).unwrap(),
+            libpq_url(&url(&["wr ong", "'p%zw"].concat()), offers_tls).unwrap(),
             url(&["wr%20ong", "%27p%25zw"].concat())
         );
     }
@@ -267,9 +295,109 @@ mod tests {
         let secret = ["credential", "value"].join("-");
         let url = format!("postgresql://u:{secret}@{host_and_path}");
 
-        let error = libpq_url(&url).unwrap_err().to_string();
+        let error = libpq_url(&url, offers_tls).unwrap_err().to_string();
 
         assert!(!error.contains(&secret), "{error}");
         assert_eq!(error, "Invalid IPv6 URL");
+    }
+
+    #[rstest]
+    fn libpq_reads_the_tls_quaint_and_the_pool_read(
+        #[values(
+            None,
+            Some("disable"),
+            Some("allow"),
+            Some("prefer"),
+            Some("require"),
+            Some("verify-ca"),
+            Some("verify-full")
+        )]
+        sslmode: Option<&str>,
+        #[values(None, Some("strict"), Some("accept_invalid_certs"), Some("yes"))]
+        sslaccept: Option<&str>,
+        #[values(None, Some("/ca.pem"))] sslcert: Option<&str>,
+        #[values(None, Some("/root.pem"), Some("system"))] sslrootcert: Option<&str>,
+        #[values(true, false)] tls_offered: bool,
+    ) {
+        let url = format!(
+            "postgresql://u@db/proxy?{}",
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(
+                    [
+                        ("sslmode", sslmode),
+                        ("sslaccept", sslaccept),
+                        ("sslcert", sslcert),
+                        ("sslrootcert", sslrootcert),
+                    ]
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key, value)))
+                )
+                .finish()
+        );
+
+        let libpq = libpq_url(&url, |_, _| tls_offered).unwrap();
+
+        assert_eq!(
+            ssl(&libpq, tls_offered),
+            ssl(&url, tls_offered),
+            "{url} -> {libpq}"
+        );
+    }
+
+    /// libpq has no verify-if-offered mode, so the server is asked once whether it offers TLS, as the pool
+    /// asks it, and the url pins the answer.
+    #[rstest]
+    #[case::prefer_with_verification_and_tls_offered_verifies(
+        "postgresql://writer/db?sslmode=prefer&sslaccept=strict",
+        true,
+        "postgresql://writer/db?sslrootcert=system&sslmode=verify-full"
+    )]
+    #[case::prefer_with_verification_and_no_tls_offered_is_plaintext(
+        "postgresql://writer/db?sslmode=prefer&sslaccept=strict",
+        false,
+        "postgresql://writer/db?sslmode=disable"
+    )]
+    #[case::a_ca_with_no_tls_offered_is_plaintext(
+        "postgresql://writer/db?sslcert=/ca.pem&sslaccept=strict",
+        false,
+        "postgresql://writer/db?sslmode=disable"
+    )]
+    fn a_check_only_if_tls_is_offered_follows_the_server(
+        #[case] url: &str,
+        #[case] tls_offered: bool,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(libpq_url(url, |_, _| tls_offered).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::the_default_port(
+        "postgresql://u@db.example.com/x?sslmode=prefer&sslaccept=strict",
+        "db.example.com",
+        5432
+    )]
+    #[case::an_ipv6_host(
+        "postgresql://u@[::1]:6543/x?sslmode=prefer&sslaccept=strict",
+        "::1",
+        6543
+    )]
+    fn the_server_asked_is_the_urls(#[case] url: &str, #[case] host: &str, #[case] port: u16) {
+        let mut asked = None;
+
+        libpq_url(url, |h, p| {
+            asked = Some((h.to_owned(), p));
+            true
+        })
+        .unwrap();
+
+        assert_eq!(asked, Some((host.to_owned(), port)));
+    }
+
+    #[rstest]
+    #[case::required_tls("postgresql://writer/db?sslmode=require&sslaccept=strict")]
+    #[case::disabled_tls("postgresql://writer/db?sslmode=disable&sslaccept=strict")]
+    #[case::no_check("postgresql://writer/db?sslmode=prefer")]
+    fn a_url_that_settles_tls_asks_the_server_nothing(#[case] url: &str) {
+        libpq_url(url, |_, _| panic!("asked the server for {url}")).unwrap();
     }
 }
