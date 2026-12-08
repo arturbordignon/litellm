@@ -786,7 +786,6 @@ def test_login_resume_ignores_a_return_to_without_a_valid_dashboard_session(clie
     assert response.headers["location"].endswith("/ui?login=success")
 
 
-
 _CROSS_SITE_NAVIGATE: Final = {"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"}
 _OTHER_SITE: Final = "http://other.example"
 _JSON_BODY: Final = '{"username":"admin","password":"password","code":"valid-code","x":"="}'
