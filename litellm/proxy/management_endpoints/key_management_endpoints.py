@@ -89,6 +89,7 @@ from litellm.proxy.auth.auth_utils import (
     abbreviate_api_key,
     enforce_batch_limits_are_admin_only,
     enforce_budget_throttle_is_admin_only,
+    enforce_key_config_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
@@ -1781,6 +1782,7 @@ async def _common_key_generation_helper(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    enforce_key_config_is_admin_only(data.config, None, user_api_key_dict)
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -4308,6 +4310,7 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    enforce_key_config_is_admin_only(data.config, existing_key_row.config, user_api_key_dict)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # LiteLLM_VerificationToken.config is a bare dict
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -7077,6 +7080,7 @@ async def _execute_virtual_key_regeneration(
             user_api_key_dict=user_api_key_dict,
             entity="key",
         )
+        enforce_key_config_is_admin_only(data.config, key_in_db.config, user_api_key_dict)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # LiteLLM_VerificationToken.config is a bare dict
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
             top_level_grants=data.allowed_vector_store_indexes,
