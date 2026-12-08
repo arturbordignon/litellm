@@ -225,6 +225,9 @@ class RouteChecks:
                     if RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
+                    ) or (
+                        allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
+                        and RouteChecks._is_azure_openai_route(route=route)
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
