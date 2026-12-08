@@ -409,6 +409,16 @@ def iter_known_tool_name_spellings(tool_name: str, server: MCPServer) -> Iterato
         yield add_server_prefix_to_name(tool_name, prefix)
 
 
+def registry_tool_name_forms(tool_name: str, server: MCPServer) -> tuple[str, ...]:
+    """Every name besides the bare ``tool_name`` a tool policy row may be keyed on."""
+    display_name: Final = (server.tool_name_to_display_name or {}).get(tool_name)
+    return (
+        *(form for form in iter_known_tool_name_spellings(tool_name, server) if form != tool_name),
+        f"{server.name}/{tool_name}",
+        *((display_name,) if display_name else ()),
+    )
+
+
 def openapi_tool_name(operation_id: str) -> str:
     """Return the tool name ``_register_openapi_tools`` registers ``operation_id`` under.
 
