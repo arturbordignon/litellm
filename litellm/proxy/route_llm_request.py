@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -978,6 +978,30 @@ def _merge_router_settings_override(
     return _ROUTER_ONLY_SETTINGS.intersection(updates)
 
 
+async def _enforce_comma_separated_fanout_rpm(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    models: Sequence[str],
+    request_data: Mapping[str, object],
+) -> None:
+    """Charge additional RPM for comma-separated model fanout before dispatching."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        ParallelRequestLimiterHook,
+        enforce_fanout_request_rate_limits,
+    )
+
+    limiter: Final = proxy_server.proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+    if not isinstance(limiter, ParallelRequestLimiterHook):
+        return
+    await enforce_fanout_request_rate_limits(
+        limiter,
+        user_api_key_dict,
+        models,
+        request_data=request_data,
+    )
+
+
 async def route_request(
     data: dict[str, object],
     llm_router: LitellmRouter | None,
@@ -1074,15 +1098,27 @@ async def _route_request_single_attempt(
     ):
         # Handle batch completions with comma-separated models BEFORE user_config check
         # This ensures batch completion logic is applied even when user_config is set
+        models: Final = [model.strip() for model in comma_separated_models.split(",")]
         if data.get("fastest_response", False):
+            if user_api_key_dict is not None and len(models) > 1:
+                await _enforce_comma_separated_fanout_rpm(
+                    user_api_key_dict=user_api_key_dict,
+                    models=models,
+                    request_data=direct_litellm_kwargs(),
+                )
             fastest_router: Final = require_attributes(
                 llm_router, _FastestResponseRouter, "abatch_completion_fastest_response"
             )
             return fastest_router.abatch_completion_fastest_response(**data)
         if data.get("stream") is True:
             raise ProxyCommaSeparatedModelsStreamError()
+        if user_api_key_dict is not None and len(models) > 1:
+            await _enforce_comma_separated_fanout_rpm(
+                user_api_key_dict=user_api_key_dict,
+                models=models,
+                request_data=direct_litellm_kwargs(),
+            )
         data.pop("model")
-        models: Final = [model.strip() for model in comma_separated_models.split(",")]
         batch_router: Final = require_attributes(llm_router, _BatchCompletionRouter, "abatch_completion")
         return batch_router.abatch_completion(models=models, **data)
 

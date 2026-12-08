@@ -2095,6 +2095,111 @@ async def enforce_mcp_server_rate_limits(
         handle_rate_limit_error(limiter, response, scoped.descriptors)
 
 
+def _rpm_only_descriptor(descriptor: RateLimitDescriptor) -> RateLimitDescriptor | None:
+    rate_limit: Final = descriptor.get("rate_limit")
+    if rate_limit is None or rate_limit.get("requests_per_unit") is None:
+        return None
+    return {
+        **descriptor,
+        "rate_limit": {
+            **rate_limit,
+            "tokens_per_unit": None,
+            "max_parallel_requests": None,
+        },
+    }
+
+
+def _tighter_rpm_descriptor(
+    existing: RateLimitDescriptor | None,
+    incoming: RateLimitDescriptor,
+) -> RateLimitDescriptor:
+    if existing is None:
+        return incoming
+    existing_limit: Final = (existing.get("rate_limit") or {}).get("requests_per_unit")
+    incoming_limit: Final = (incoming.get("rate_limit") or {}).get("requests_per_unit")
+    if existing_limit is not None and (incoming_limit is None or existing_limit <= incoming_limit):
+        return existing
+    return incoming
+
+
+async def enforce_fanout_request_rate_limits(
+    limiter: ParallelRequestLimiterHook,
+    user_api_key_dict: UserAPIKeyAuth,
+    models: Sequence[str],
+    request_data: Mapping[str, object] | None = None,
+) -> None:
+    """Charge the additional backend completions launched by a comma-separated model fanout.
+
+    The proxy's pre-call hook already counted 1 request against non-model scopes for the incoming
+    HTTP request, while per-model RPM windows keyed on each split model name were not matched by
+    the unsplit comma-separated ``model`` string. Charge ``N - 1`` against non-model RPM scopes
+    and the per-model occurrence count against each split model's RPM scopes in a single atomic
+    check, keeping the tightest RPM ceiling whenever two scopes share a ``(key, value)`` identity
+    and stripping TPM/parallel caps so pre-call TPM ceilings never falsely 429.
+    """
+    from collections import Counter
+
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import limiter_policy, pre_call_request
+
+    extra_requests: Final = len(models) - 1
+    if extra_requests <= 0:
+        return
+    data: Final = request_data or MappingProxyType({})
+    built: Final = await run_scoped(
+        limiter,
+        user_api_key_dict,
+        data,
+        {"kind": "request"},
+        {"kind": "build"},
+    )
+    by_id: Final[dict[tuple[str, str], RateLimitDescriptor]] = {}  # mutable-ok: merged across split models
+    counts: Final[dict[tuple[str, str], int]] = {}  # mutable-ok: merged across split models
+    for descriptor in built.descriptors:
+        rpm_only = _rpm_only_descriptor(descriptor)
+        if rpm_only is None:
+            continue
+        desc_id = (rpm_only["key"], rpm_only["value"])
+        by_id[desc_id] = _tighter_rpm_descriptor(by_id.get(desc_id), rpm_only)
+        counts[desc_id] = extra_requests
+    base_ids: Final[frozenset[tuple[str, str]]] = frozenset(by_id)
+
+    for model_name, count in Counter(models).items():
+        if not model_name:
+            continue
+        model_built = await run_scoped(
+            limiter,
+            user_api_key_dict,
+            {**data, "model": model_name},
+            {"kind": "request"},
+            {"kind": "build"},
+        )
+        model_by_id: dict[tuple[str, str], RateLimitDescriptor] = {}  # mutable-ok: dedupe within model
+        for descriptor in model_built.descriptors:
+            rpm_only = _rpm_only_descriptor(descriptor)
+            if rpm_only is None:
+                continue
+            desc_id = (rpm_only["key"], rpm_only["value"])
+            model_by_id[desc_id] = _tighter_rpm_descriptor(model_by_id.get(desc_id), rpm_only)
+        for desc_id, rpm_only in model_by_id.items():
+            by_id[desc_id] = _tighter_rpm_descriptor(by_id.get(desc_id), rpm_only)
+            if desc_id not in base_ids:
+                counts[desc_id] = counts.get(desc_id, 0) + count
+
+    if not by_id:
+        return
+    rpm_descriptors: Final[tuple[RateLimitDescriptor, ...]] = tuple(by_id.values())
+    increments: Final[tuple[tuple[int, int], ...]] = tuple((counts[desc_id], 0) for desc_id in by_id)
+    reply: Final = await limiter.native_companion.atomic_check_and_increment(
+        _native_descriptors(limiter, rpm_descriptors, skip_tpm_check=True),
+        list(increments),
+        json.dumps(limiter_policy(limiter)),
+        pre_call_request() if limiter.rate_limits.has_request_batch else None,
+    )
+    response: Final = _native_reply(reply)
+    if response["overall_code"] == "OVER_LIMIT":
+        handle_rate_limit_error(limiter, response, rpm_descriptors, ",".join(models))
+
+
 def registry_agent(agent_id: str) -> "AgentResponse | None":
     """Look up an agent from the in-memory registry by ID."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry

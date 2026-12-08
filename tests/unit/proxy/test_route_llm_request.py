@@ -1507,7 +1507,9 @@ async def test_route_request_pass_through_never_falls_back_to_the_global_model_f
     with respx.mock(assert_all_called=False) as respx_mock:
         requested: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-pass-through"
-        ).mock(return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}}))
+        ).mock(
+            return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}})
+        )
         not_granted: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-not-granted"
         ).mock(return_value=_chat_completion_response("gpt-not-granted"))
@@ -2127,7 +2129,9 @@ async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
     messages: Final = [{"role": "user", "content": "hi"}]
 
     with pytest.raises(ProxyModelNotFoundError) as exc_info:
-        await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
+        await route_request(
+            {"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion"
+        )
 
     assert exc_info.value.status_code == 400
     assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
@@ -2855,7 +2859,9 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
 
     with respx.mock(assert_all_called=True) as respx_mock:
         file_route: Final = respx_mock.route(method=method, url=f"{_TEAM_OPENAI_BASE}{path}").mock(
-            return_value=httpx.Response(404, json={"error": {"message": "No file found", "type": "invalid_request_error"}})
+            return_value=httpx.Response(
+                404, json={"error": {"message": "No file found", "type": "invalid_request_error"}}
+            )
         )
         chat_route: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/chat/completions").mock(
             return_value=_chat_completion_response("gpt-5.4-mini")
@@ -3084,7 +3090,6 @@ async def test_registered_store_credential_wins_over_the_team_deployment_on_a_mo
     assert route.calls.last.request.headers["Authorization"] == "Bearer store-credential-key"
 
 
-
 @pytest.mark.asyncio
 async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_for_later_file_uploads(
     monkeypatch: pytest.MonkeyPatch,
@@ -3147,6 +3152,7 @@ async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_
     assert upload.calls.last.request.headers["Content-Type"].startswith("multipart/form-data")
     assert upload.calls.last.request.headers["X-Team"] == "team-a"
 
+
 @pytest.fixture(autouse=True)
 def discard_cached_user_config_routers() -> Iterator[None]:
     yield
@@ -3197,7 +3203,9 @@ async def _settle_router_accounting() -> None:
             await GLOBAL_LOGGING_WORKER.flush()
         finally:
             await GLOBAL_LOGGING_WORKER.stop()
-        while pending := {task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)}:
+        while pending := {
+            task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)
+        }:
             _, still_running = await asyncio.wait(pending, timeout=5)
             assert not still_running, still_running
         if GLOBAL_LOGGING_WORKER.pending_count == 0:
@@ -3801,3 +3809,298 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_model_fanout_rejects_when_exceeding_rpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comma-separated fanout into N completions must enforce the N-1 extra RPM before dispatch."""
+    from fastapi import HTTPException
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.router import Router
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache())
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+
+    router: Final = Router(
+        model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}}]
+    )
+    dispatched: list[object] = []
+
+    async def _record_batch(**kwargs: object) -> object:
+        dispatched.append(kwargs)
+        return []
+
+    monkeypatch.setattr(router, "abatch_completion", _record_batch)
+
+    auth: Final = UserAPIKeyAuth(api_key="test-fanout-key", rpm_limit=2)
+    with pytest.raises(HTTPException) as exc_info:
+        await route_request(
+            data={
+                "model": "gpt-4o,gpt-4o,gpt-4o,gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acompletion",
+            user_api_key_dict=auth,
+        )
+
+    assert exc_info.value.status_code == 429
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_fastest_response_fanout_rejects_when_exceeding_rpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fastest_response comma-separated fanout must also charge N-1 extra RPM before dispatch."""
+    from fastapi import HTTPException
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.router import Router
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache())
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+
+    router: Final = Router(
+        model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}}]
+    )
+    dispatched: list[object] = []
+
+    async def _record_fastest(**kwargs: object) -> object:
+        dispatched.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(router, "abatch_completion_fastest_response", _record_fastest)
+
+    auth: Final = UserAPIKeyAuth(api_key="test-fastest-fanout-key", rpm_limit=2)
+    with pytest.raises(HTTPException) as exc_info:
+        await route_request(
+            data={
+                "model": "gpt-4o,gpt-4o,gpt-4o,gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "fastest_response": True,
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acompletion",
+            user_api_key_dict=auth,
+        )
+
+    assert exc_info.value.status_code == 429
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_fanout_within_rpm_limit_dispatches_and_consumes_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fanout within rpm_limit dispatches and consumes N-1 requests so a follow-up exceeding quota is rejected."""
+    from fastapi import HTTPException
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.router import Router
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache())
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "m1", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+            {"model_name": "m2", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+            {"model_name": "m3", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+        ]
+    )
+    dispatched: list[object] = []
+
+    async def _record_batch(**kwargs: object) -> object:
+        dispatched.append(kwargs)
+        return []
+
+    monkeypatch.setattr(router, "abatch_completion", _record_batch)
+
+    auth: Final = UserAPIKeyAuth(api_key="test-within-limit-key", rpm_limit=3)
+    # First 3-model fanout consumes 2 extra RPM (<= 3) and dispatches.
+    result_coro: Final = await route_request(
+        data={
+            "model": "m1,m2,m3",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        llm_router=router,
+        user_model=None,
+        route_type="acompletion",
+        user_api_key_dict=auth,
+    )
+    await result_coro
+    assert len(dispatched) == 1
+
+    # Second 3-model fanout needs 2 more RPM (total 4 > 3) and is rejected before dispatch.
+    with pytest.raises(HTTPException) as exc_info:
+        await route_request(
+            data={
+                "model": "m1,m2,m3",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acompletion",
+            user_api_key_dict=auth,
+        )
+
+    assert exc_info.value.status_code == 429
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_fanout_does_not_trip_full_tpm_ceiling_when_within_rpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fanout RPM charging must ignore TPM windows so a key already at its TPM ceiling is not falsely 429ed."""
+    from types import MappingProxyType
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        _PROXY_MaxParallelRequestsHandler_v3,
+        run_scoped,
+    )
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.router import Router
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache())
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "m1", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+            {"model_name": "m2", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+        ]
+    )
+    dispatched: list[object] = []
+
+    async def _record_batch(**kwargs: object) -> object:
+        dispatched.append(kwargs)
+        return []
+
+    monkeypatch.setattr(router, "abatch_completion", _record_batch)
+
+    auth: Final = UserAPIKeyAuth(api_key="test-full-tpm-key", rpm_limit=5, tpm_limit=100)
+    # Simulate pre-call landing exactly on the caller's TPM ceiling (100/100) with 1/5 RPM used.
+    await run_scoped(
+        limiter,
+        auth,
+        MappingProxyType({"model": "m1,m2"}),
+        {"kind": "request"},
+        {"kind": "charge", "requests": 1, "tokens": 100},
+    )
+
+    result_coro: Final = await route_request(
+        data={
+            "model": "m1,m2",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        llm_router=router,
+        user_model=None,
+        route_type="acompletion",
+        user_api_key_dict=auth,
+    )
+    await result_coro
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_comma_separated_fanout_enforces_per_model_rpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comma-separated fanout must enforce per-model RPM limits even when no global rpm_limit is set."""
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.router import Router
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache())
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "m1", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"}},
+        ]
+    )
+    dispatched: list[object] = []
+
+    async def _record_batch(**kwargs: object) -> object:
+        dispatched.append(kwargs)
+        return []
+
+    monkeypatch.setattr(router, "abatch_completion", _record_batch)
+
+    # No global rpm_limit; only per-model RPM limit of 2 on "m1".
+    auth: Final = UserAPIKeyAuth(
+        api_key="test-per-model-rpm-key",
+        metadata={"model_rpm_limit": {"m1": 2}},
+    )
+
+    # Requesting 3 completions for "m1" via comma-separated fanout exceeds m1's RPM limit of 2.
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await route_request(
+            data={
+                "model": "m1,m1,m1",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acompletion",
+            user_api_key_dict=auth,
+        )
+
+    assert exc_info.value.status_code == 429
+    assert dispatched == []
