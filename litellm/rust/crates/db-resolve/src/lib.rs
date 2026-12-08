@@ -1,6 +1,7 @@
 mod database_url;
 mod endpoint;
 mod error;
+mod libpq;
 mod location;
 mod probe;
 mod quaint;
@@ -13,8 +14,10 @@ use litellm_db::Endpoint;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
+pub use database_url::InvalidIpv6Url;
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
+pub use libpq::libpq_url;
 pub use location::{REPLICA_URL, WRITER_URL};
 pub use quaint::{QuaintUrl, RootCert, quaint_url};
 
