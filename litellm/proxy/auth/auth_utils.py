@@ -2978,6 +2978,8 @@ def get_model_from_request(
     if handler_model is not None:
         if url_model is None:
             return handler_model
+        if handler_model == url_model.name:
+            return url_model.target
         handler_with_url: Final[list[str]] = []  # mutable-ok: the append helper fills a list
         _append_model_candidates(handler_with_url, handler_model)
         _append_model_candidates(handler_with_url, url_model.target)
