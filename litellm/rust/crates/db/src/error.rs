@@ -1,5 +1,9 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "native authorization requires an explicit schema in the database URL unless the effective and default search paths both resolve to public alone"
+    )]
+    AmbiguousAuthSchema,
     #[error("database query failed")]
     Query(#[from] sqlx::Error),
     #[error("database query failed during connection acquisition")]

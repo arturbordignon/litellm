@@ -68,7 +68,7 @@ impl SpendLogRepository {
         self.database
             .run(WINDOW_SPEND, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                    .query(Side::Read, DefaultSchema::Auth, async |db| {
                         queries::window_spend(db, owner, owner_id, since).await
                     })
             })
@@ -84,42 +84,42 @@ impl SpendLogRepository {
         transaction_timeout: Duration,
     ) -> Result<usize, Error> {
         self.database
-            .run(INSERT_SPEND_LOGS, || {
-                self.write(writes, transaction_timeout)
+            .run(INSERT_SPEND_LOGS, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                write_batch(&mut session, writes, transaction_timeout).await
             })
             .await
     }
+}
 
-    async fn write(
-        &self,
-        writes: &[SpendLogWrite],
-        transaction_timeout: Duration,
-    ) -> Result<usize, Error> {
-        let logs: Vec<&SpendLogRecord> = writes
-            .iter()
-            .filter(|write| write.delivery.is_none())
-            .filter_map(|write| write.log.as_ref())
-            .collect();
-        let ledger: Vec<&SpendLogWrite> = writes
-            .iter()
-            .filter(|write| write.delivery.is_some())
-            .collect();
-        let mut session = self.database.open_session(Side::Writer).await?;
-        let logged = if logs.is_empty() {
-            0
-        } else {
-            session
-                .query(DefaultSchema::Public, async |db| {
-                    queries::insert_spend_log_rows(db, json_text(&logs)?).await
-                })
-                .await?
-                .len()
-        };
-        if ledger.is_empty() {
-            return Ok(logged);
-        }
-        Ok(logged + commit_ledger(&mut session, &ledger, transaction_timeout).await?)
+async fn write_batch(
+    session: &mut Session<'_>,
+    writes: &[SpendLogWrite],
+    transaction_timeout: Duration,
+) -> Result<usize, Error> {
+    let logs: Vec<&SpendLogRecord> = writes
+        .iter()
+        .filter(|write| write.delivery.is_none())
+        .filter_map(|write| write.log.as_ref())
+        .collect();
+    let ledger: Vec<&SpendLogWrite> = writes
+        .iter()
+        .filter(|write| write.delivery.is_some())
+        .collect();
+    let logged = if logs.is_empty() {
+        0
+    } else {
+        session
+            .query(DefaultSchema::SearchPath, async |db| {
+                queries::insert_spend_log_rows(db, json_text(&logs)?).await
+            })
+            .await?
+            .len()
+    };
+    if ledger.is_empty() {
+        return Ok(logged);
     }
+    Ok(logged + commit_ledger(session, &ledger, transaction_timeout).await?)
 }
 
 async fn commit_ledger(
@@ -324,6 +324,53 @@ mod tests {
             write("delivery-a", "ledger-a-replayed", true),
             write("delivery-c", "ledger-c", false),
         ]
+    }
+
+    #[tokio::test]
+    async fn legacy_and_ledger_logs_share_the_effective_schema() -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let postgres = litellm_db_testing::MigratedPostgres::start().await?;
+        let mut connection = postgres.pool().acquire().await?;
+        connection.execute(r#"CREATE SCHEMA accounting;
+            CREATE TABLE accounting."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
+            CREATE TABLE accounting."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
+            SET search_path TO accounting, public"#).await?;
+        let mut session = super::Session::new(
+            litellm_db::Checkout {
+                connection,
+                schema: None,
+            },
+            true,
+        );
+        let writes = [
+            SpendLogWrite {
+                log: Some(row("plain")),
+                delivery: None,
+            },
+            write("delivery", "with-ledger", true),
+        ];
+        assert_eq!(
+            super::write_batch(&mut session, &writes, Duration::from_secs(10)).await?,
+            2
+        );
+        let counts = postgres
+            .pool()
+            .fetch_one(
+                r#"SELECT
+            (SELECT count(*) FROM accounting."LiteLLM_SpendLogs"),
+            (SELECT count(*) FROM accounting."LiteLLM_SpendLogDelivery"),
+            (SELECT count(*) FROM public."LiteLLM_SpendLogs")"#,
+            )
+            .await?;
+        assert_eq!(
+            (
+                counts.try_get::<i64, _>(0)?,
+                counts.try_get::<i64, _>(1)?,
+                counts.try_get::<i64, _>(2)?
+            ),
+            (2, 1, 0)
+        );
+        Ok(())
     }
 
     #[rstest]
