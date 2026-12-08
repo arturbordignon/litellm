@@ -1,3 +1,7 @@
+from collections.abc import Callable, Mapping
+
+import httpx
+
 """Pin tests for proxy_server.py login/SSO routes (PR3).
 
 Routes covered:
