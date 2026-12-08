@@ -90,6 +90,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
     enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
+    enforce_stored_oci_key_file_fallbacks_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
@@ -1769,6 +1770,7 @@ async def _common_key_generation_helper(
         prisma_client=prisma_client,
     )
 
+    enforce_stored_oci_key_file_fallbacks_are_admin_only(getattr(data, "router_settings", None), user_api_key_dict)
     enforce_output_token_estimates_are_admin_only(
         data=data,
         existing_metadata=None,
@@ -4296,6 +4298,7 @@ async def _validate_update_key_data(
     )
     await validate_scalar_budget_attachment(checked_prisma_client, data.budget_id)
 
+    enforce_stored_oci_key_file_fallbacks_are_admin_only(getattr(data, "router_settings", None), user_api_key_dict)
     enforce_output_token_estimates_are_admin_only(
         data=data,
         existing_metadata=_existing_metadata if isinstance(_existing_metadata, dict) else None,
@@ -7065,6 +7068,7 @@ async def _execute_virtual_key_regeneration(
         enforce_budget_throttle_is_admin_only(
             data=data, stored_throttle=_stored_budget_throttle(key_in_db), user_api_key_dict=user_api_key_dict
         )
+        enforce_stored_oci_key_file_fallbacks_are_admin_only(getattr(data, "router_settings", None), user_api_key_dict)
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=_existing_key_metadata if isinstance(_existing_key_metadata, dict) else None,

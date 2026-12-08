@@ -379,6 +379,12 @@ def reject_federated_credential_reference(body: Mapping[str, object]) -> None:
         )
 
 
+def non_admin_oci_key_file_allowed() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("allow_non_admin_oci_key_file") is True
+
+
 _DEPLOYMENT_MANAGEMENT_ROUTES: Final[frozenset[str]] = frozenset(
     ("/model/new", "/model/update", "/model/delete", "/health/test_connection")
 )
@@ -1158,11 +1164,56 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_request_oci_key_files(request_body, manages_deployments=manages_deployments)  # pyright: ignore[reportUnknownArgumentType]  # request_body is the route's untyped parsed body
     return True
 
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+def stored_fallbacks_set_oci_key_file(router_settings: object) -> bool:
+    """Whether a key's or team's stored ``router_settings`` has a fallback target naming an OCI key file."""
+    settings: Final = (
+        router_settings.model_dump()
+        if isinstance(router_settings, BaseModel)
+        else _coerce_metadata_to_dict(router_settings)
+    )
+    return settings is not None and any(
+        isinstance(target, Mapping) and target.get("oci_key_file") for target in iter_request_fallback_targets(settings)
+    )
+
+
+def enforce_stored_oci_key_file_fallbacks_are_admin_only(
+    router_settings: object, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    if (
+        user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value
+        and stored_fallbacks_set_oci_key_file(router_settings)
+        and not non_admin_oci_key_file_allowed()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only proxy admins can set oci_key_file on a router_settings fallback target."},
+        )
+
+
+def _reject_request_oci_key_files(request_body: Mapping[str, object], *, manages_deployments: bool) -> None:
+    """The OCI signer reads ``oci_key_file`` from the proxy host, so only a deployment sets it."""
+    bodies: Final = (
+        request_body,
+        *(target for target in iter_request_fallback_targets(request_body) if isinstance(target, dict)),
+        *_iter_user_config_litellm_params(request_body.get("user_config")),
+    )
+    if (
+        not manages_deployments
+        and any(body.get("oci_key_file") for body in bodies)
+        and not non_admin_oci_key_file_allowed()
+    ):
+        raise ValueError(
+            "Rejected Request: oci_key_file cannot be set in a request body. "
+            "A proxy admin configures it on the deployment."
+        )
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:

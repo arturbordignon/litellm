@@ -3,9 +3,9 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 """
 
 import base64
-import traceback
 import logging
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
@@ -24,17 +24,14 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
-    is_authentication_failure,
-    refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
+    enforce_team_s3_bucket_allowlist,
     get_customer_user_header_from_mapping,
-    log_once_if_budget_reservation_disabled,
-    warn_once_if_custom_auth_skips_common_checks,
     get_end_user_id_from_request_body,
     get_key_mcp_rpm_limit,
     get_key_model_rpm_limit,
@@ -45,9 +42,12 @@ from litellm.proxy.auth.auth_utils import (
     get_project_model_rpm_limit,
     get_project_model_tpm_limit,
     get_request_route_template,
-    enforce_team_s3_bucket_allowlist,
+    is_authentication_failure,
     is_request_body_safe,
+    log_once_if_budget_reservation_disabled,
     pre_db_read_auth_checks,
+    refusals_fail_authentication,
+    warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -7140,3 +7140,92 @@ def test_only_proxy_admins_enable_budget_throttle_on_a_key(
         enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
     assert rejection.value.status_code == 403
     assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
+
+
+
+_CALLER_KEY_FILE: Final = "/keys/caller.pem"
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "refused"),
+    [
+        ("/chat/completions", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/v1/embeddings", {"oci_key_file": _CALLER_KEY_FILE}, True),
+        ("/chat/completions", {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}, True),
+        (
+            "/chat/completions",
+            {"router_settings_override": {"fallbacks": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}},
+            True,
+        ),
+        (
+            "/chat/completions",
+            {
+                "user_config": {
+                    "model_list": [{"model_name": "m", "litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}]
+                }
+            },
+            True,
+        ),
+        ("/chat/completions", {"oci_key_file": ""}, False),
+        ("/chat/completions", {"metadata": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"litellm_params": {"oci_key_file": _CALLER_KEY_FILE}}, False),
+        ("/chat/completions", {"fallbacks": ["oci-backup"]}, False),
+        ("/model/new", {"oci_key_file": _CALLER_KEY_FILE}, False),
+        ("/health/test_connection", {"oci_key_file": _CALLER_KEY_FILE}, False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+def test_request_bodies_cannot_set_the_oci_key_file(
+    route: str, body: dict[str, object], refused: bool, allow_non_admin_oci_key_file: bool
+) -> None:
+    general_settings: Final = {
+        "allow_client_side_credentials": True,
+        "allow_non_admin_oci_key_file": allow_non_admin_oci_key_file,
+    }
+    with patch(
+        "litellm.proxy.proxy_server.general_settings", general_settings
+    ):  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        if refused and not allow_non_admin_oci_key_file:
+            with pytest.raises(ValueError, match="oci_key_file"):
+                is_request_body_safe(body, general_settings, None, "oci-model", route=route)
+        else:
+            assert is_request_body_safe(body, general_settings, None, "oci-model", route=route) is True
+
+
+_STORED_KEY_FILE_FALLBACKS: Final = {
+    "fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": _CALLER_KEY_FILE}]}]
+}
+
+
+@pytest.mark.parametrize(
+    ("router_settings", "role", "refused"),
+    [
+        (_STORED_KEY_FILE_FALLBACKS, "internal_user", True),
+        (
+            {"context_window_fallbacks": [{"oci-model": [{"model": "b", "oci_key_file": _CALLER_KEY_FILE}]}]},
+            "internal_user",
+            True,
+        ),
+        (_STORED_KEY_FILE_FALLBACKS, "proxy_admin", False),
+        ({"fallbacks": [{"oci-model": ["oci-backup"]}]}, "internal_user", False),
+        ({"fallbacks": [{"oci-model": [{"model": "oci-backup", "oci_key_file": ""}]}]}, "internal_user", False),
+        ({"num_retries": 2}, "internal_user", False),
+        (None, "internal_user", False),
+    ],
+)
+@pytest.mark.parametrize("allow_non_admin_oci_key_file", [False, True])
+def test_stored_router_settings_fallbacks_cannot_set_the_oci_key_file(
+    router_settings: dict[str, object] | None, role: str, refused: bool, allow_non_admin_oci_key_file: bool
+) -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+
+    caller: Final = UserAPIKeyAuth(user_id="u-1", user_role=role)
+    with patch(  # test-quality-ok: the proxy's settings global is where the opt-out lives
+        "litellm.proxy.proxy_server.general_settings", {"allow_non_admin_oci_key_file": allow_non_admin_oci_key_file}
+    ):
+        if refused and not allow_non_admin_oci_key_file:
+            with pytest.raises(HTTPException) as denied:
+                enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
+            assert denied.value.status_code == 403
+        else:
+            enforce_stored_oci_key_file_fallbacks_are_admin_only(router_settings, caller)
