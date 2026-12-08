@@ -6,14 +6,14 @@ use litellm_python_compat::number;
 use crate::{
     Error, Expected, Ignored,
     location::Location,
-    query::{Key, Query, SslModeText},
+    query::{Key, Query},
+    tls::Tls,
 };
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
-const STRICT: &str = "strict";
 /// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
 /// timeout: `0` (no timeout) vs v6's `5s`", https://www.prisma.io/docs/orm/overview/databases/postgresql
 /// (read 2026-12-05).
@@ -45,52 +45,6 @@ pub struct Overlay {
     pub unnamed_statements: bool,
     pub session_timeouts: Vec<(&'static str, i64)>,
     pub client_identity: Option<ClientIdentity>,
-}
-
-struct Tls<'a> {
-    mode: SslModeText,
-    strict: bool,
-    root_cert: Option<&'a str>,
-}
-
-impl<'a> Tls<'a> {
-    fn read(query: &'a Query) -> Self {
-        let mode = query.ssl_mode();
-        let verifies = matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull);
-        let root_cert = query.get(Key::Sslrootcert);
-        Self {
-            mode,
-            strict: query
-                .get(Key::Sslaccept)
-                .map_or(verifies || root_cert.is_some(), |accept| accept == STRICT),
-            root_cert: query.get(Key::Sslcert).or(root_cert),
-        }
-    }
-
-    fn needs_probe(&self) -> bool {
-        self.mode == SslModeText::Prefer && self.strict
-    }
-
-    fn ssl(&self, tls_offered: bool) -> (SslMode, Option<PathBuf>) {
-        if self.mode == SslModeText::Disable || (self.needs_probe() && !tls_offered) {
-            return (SslMode::Disable, None);
-        }
-        if self.strict {
-            let verified = match self.mode {
-                SslModeText::VerifyCa => SslMode::VerifyCa,
-                _ => SslMode::VerifyFull,
-            };
-            return (verified, self.root_cert.map(PathBuf::from));
-        }
-        match self.mode {
-            SslModeText::Require | SslModeText::VerifyCa | SslModeText::VerifyFull => {
-                (SslMode::Require, None)
-            }
-            SslModeText::Disable | SslModeText::Prefer | SslModeText::Unknown => {
-                (SslMode::Prefer, None)
-            }
-        }
-    }
 }
 
 pub(crate) fn needs_tls_probe(location: &Location) -> bool {

@@ -4,6 +4,7 @@ mod location;
 mod probe;
 mod query;
 mod settings;
+mod tls;
 
 use litellm_config::GeneralSettings;
 use litellm_db::Endpoint;
