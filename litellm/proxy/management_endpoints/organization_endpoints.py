@@ -68,6 +68,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
+    global_admin_member_error,
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
@@ -1702,6 +1703,28 @@ async def organization_member_delete(
 
         member_user_id: Final = await _member_delete_user_id(data, prisma_client)
 
+        membership_key: Final = {
+            "user_id_organization_id": {
+                "user_id": member_user_id,
+                "organization_id": data.organization_id,
+            }
+        }
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            existing_membership: Final = await _table(
+                OrganizationMembershipRepository(prisma_client, use_writer=True)
+            ).find_unique(where=membership_key)
+            if existing_membership is None:
+                return None
+
+            target_user_row: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
+                where={"user_id": member_user_id}
+            )
+            role_error: Final = global_admin_member_error(
+                getattr(target_user_row, "user_role", None), user_api_key_dict.user_role
+            )
+            if role_error:
+                raise HTTPException(status_code=403, detail={"error": role_error})
+
         await _remove_user_from_organization_teams(
             user_id=member_user_id,
             organization_id=data.organization_id,
@@ -1710,12 +1733,7 @@ async def organization_member_delete(
         )
 
         member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
-            where={
-                "user_id_organization_id": {
-                    "user_id": member_user_id,
-                    "organization_id": data.organization_id,
-                }
-            }
+            where=membership_key
         )
         return member_to_delete
 
