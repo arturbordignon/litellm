@@ -15,7 +15,6 @@ import litellm
 from litellm.proxy.auth.auth_checks import is_model_cost_zero
 from litellm.router import Router
 
-
 UNPRICED_ZERO_COST_MODEL = "ollama/unpriced-zero-cost-target"
 
 
@@ -769,3 +768,67 @@ class TestUnmappedModelBudgetEnforcement:
 
         result = is_model_cost_zero(model="paid-model", llm_router=mock_router)
         assert result is False
+
+    @pytest.mark.parametrize(
+        "extra_pricing",
+        [
+            {"input_cost_per_image": 0.04},
+            {"output_cost_per_image": 0.08},
+            {"input_cost_per_second": 0.006},
+            {"output_cost_per_second": 0.05},
+            {"input_cost_per_character": 0.0001},
+            {"ocr_cost_per_page": 0.001},
+            {"search_context_cost_per_query": {"search_context_size_low": 0.01}},
+            {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.001}]},
+        ],
+    )
+    def test_non_token_priced_deployment_enforces_budget_even_with_zero_token_rates(
+        self, extra_pricing: dict[str, object]
+    ) -> None:
+        """A deployment with explicit zero token rates and a positive non-token price must not waive budgets."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "non-token-priced-model",
+                    "litellm_params": {
+                        "model": "openai/custom-non-token-model",
+                        "api_key": "test-fake-key",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "non-token-priced-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        **extra_pricing,
+                    },
+                }
+            ]
+        )
+
+        assert is_model_cost_zero(model="non-token-priced-model", llm_router=router) is False
+
+    def test_explicitly_zero_non_token_pricing_stays_free(self) -> None:
+        """Explicitly zero non-token rates and empty tiered pricing keep zero-cost status."""
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "free-non-token-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                    "model_info": {
+                        "id": "free-non-token-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "input_cost_per_image": 0.0,
+                        "tiered_pricing": [],
+                    },
+                }
+            ]
+        )
+
+        assert is_model_cost_zero(model="free-non-token-model", llm_router=router) is True

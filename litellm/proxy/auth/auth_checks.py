@@ -736,8 +736,26 @@ def _prices_tokens_above_zero(card: RateCard | None) -> bool:
     )
 
 
+def _is_zero_cost(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
+
+def _deployment_explicitly_zeroes_token_cost(
+    litellm_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+) -> bool:
+    """Whether the deployment explicitly overrides per-token rates to zero."""
+    has_input_zero: Final = _is_zero_cost(litellm_params.get("input_cost_per_token")) or (
+        "input_cost_per_token" not in litellm_params and _is_zero_cost(model_info.get("input_cost_per_token"))
+    )
+    has_output_zero: Final = _is_zero_cost(litellm_params.get("output_cost_per_token")) or (
+        "output_cost_per_token" not in litellm_params and _is_zero_cost(model_info.get("output_cost_per_token"))
+    )
+    return has_input_zero and has_output_zero
+
+
 def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
-    """Whether any of the deployments carries an explicit positive per-token or per-query price.
+    """Whether any of the deployments carries an explicit positive price on any billed metric.
 
     The group's price is read from the deployments named after the routed group and from
     that group's own alias target, while an alias chain is served from the deployments named
@@ -745,12 +763,29 @@ def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> b
     request at its own rate whatever the group's price reads.
     """
     for deployment in deployments:
-        model_id = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
-        if model_id is None:
+        if _prices_tokens_above_zero(_deployment_rate_card(deployment)):
+            return True
+        litellm_params = deployment["litellm_params"]
+        model_info = as_str_mapping(deployment.get("model_info")) or _EMPTY_COST_ENTRY
+        if _entry_has_priced_metric(litellm_params, ignore_keys=_QUERY_PRICE_KEYS) or _entry_has_priced_metric(
+            model_info, ignore_keys=_QUERY_PRICE_KEYS
+        ):
+            return True
+        model_id = model_info.get("id")
+        raw_entry = (
+            as_str_mapping(litellm.model_cost.get(model_id)) or _EMPTY_COST_ENTRY
+            if isinstance(model_id, str)
+            else _EMPTY_COST_ENTRY
+        )
+        merged_query_entry = {**raw_entry, **model_info, **litellm_params}
+        if _is_positive_cost(_deployment_query_price(litellm_params, merged_query_entry)):
+            return True
+        if not raw_entry:
             continue
-        raw_entry = as_str_mapping(litellm.model_cost.get(model_id)) or _EMPTY_COST_ENTRY
-        if _prices_tokens_above_zero(_deployment_rate_card(deployment)) or _is_positive_cost(
-            _deployment_query_price(deployment["litellm_params"], raw_entry)
+        if _entry_has_priced_metric(
+            raw_entry,
+            ignore_keys=_QUERY_PRICE_KEYS,
+            ignore_token_variants=_deployment_explicitly_zeroes_token_cost(litellm_params, model_info),
         ):
             return True
     return False
@@ -762,21 +797,53 @@ def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Ma
 
 
 _EMPTY_COST_ENTRY: Final[Mapping[str, object]] = MappingProxyType({})
+_QUERY_PRICE_KEYS: Final[frozenset[str]] = frozenset(("input_cost_per_query",))
+_TOKEN_COST_PREFIXES: Final[tuple[str, ...]] = ("input_cost_per_token", "output_cost_per_token")
 
 
 def _is_positive_cost(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
-def _entry_has_priced_metric(entry: Mapping[str, object]) -> bool:
-    if entry.get("tiered_pricing") is not None:
+_PRICING_TABLE_KEYS: Final[tuple[str, ...]] = ("tiered_pricing", "off_peak_pricing", "scheduled_pricing")
+
+
+def _pricing_table_has_positive_cost(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        for item in _OPAQUE_CONTROL_ITEMS.validate_python(value):
+            tier_map = as_str_mapping(item)
+            if tier_map is not None and any(_is_positive_cost(v) for k, v in tier_map.items() if "cost_per" in k):
+                return True
+        return False
+    table_map: Final = as_str_mapping(value)
+    if table_map is None:
+        return False
+    for key, entry_val in table_map.items():
+        if "cost_per" in key and _is_positive_cost(entry_val):
+            return True
+        sub_map = as_str_mapping(entry_val)
+        if sub_map is not None and any(_is_positive_cost(sv) for sk, sv in sub_map.items() if "cost_per" in sk):
+            return True
+    return False
+
+
+def _entry_has_priced_metric(
+    entry: Mapping[str, object],
+    *,
+    ignore_keys: frozenset[str] = frozenset(),
+    ignore_token_variants: bool = False,
+) -> bool:
+    if any(_pricing_table_has_positive_cost(entry.get(table_key)) for table_key in _PRICING_TABLE_KEYS):
         return True
     for key, value in entry.items():
-        if "cost_per" not in key:
+        if key in ignore_keys or "cost_per" not in key:
+            continue
+        if ignore_token_variants and key.startswith(_TOKEN_COST_PREFIXES):
             continue
         if _is_positive_cost(value):
             return True
-        if isinstance(value, dict) and any(_is_positive_cost(nested) for nested in value.values()):
+        nested_map = as_str_mapping(value)
+        if nested_map is not None and any(_is_positive_cost(nested) for nested in nested_map.values()):
             return True
     return False
 
