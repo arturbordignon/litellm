@@ -17,6 +17,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from fnmatch import fnmatchcase
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
@@ -30,6 +31,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache, LimitedSizeOrderedDict
 from litellm.constants import (
+    ADVISOR_NATIVE_PROVIDERS,
     CLI_JWT_EXPIRATION_HOURS,
     CLI_SESSION_KEY_PREFIX,
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
@@ -204,6 +206,7 @@ from .auth_utils import (
     get_request_route,
     get_request_route_template,
     mark_authentication_failure,
+    request_advisor_model_names,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
 )
@@ -1255,6 +1258,126 @@ def request_skips_budget_checks(
     return is_model_cost_zero(model=model, llm_router=llm_router)
 
 
+def _bare_model_matches_provider(model: str, provider: str) -> bool:
+    try:
+        _, inferred_provider, _, _ = get_llm_provider(model=model)
+    except Exception:  # noqa: BLE001  # unknown bare model names cannot route to another provider
+        return True
+    return inferred_provider == provider
+
+
+def _deployment_serves_model(params: Mapping[str, object], model: str) -> bool:
+    deployed_model: Final = params.get("model")
+    if not isinstance(deployed_model, str):
+        return False
+    if deployed_model == model:
+        return True
+    provider, _, deployed_name = deployed_model.partition("/")
+    if "/" not in model:
+        if provider not in ADVISOR_NATIVE_PROVIDERS:
+            return False
+        if "*" not in deployed_model:
+            return deployed_name == model
+        return _bare_model_matches_provider(model, provider) and fnmatchcase(f"{provider}/{model}", deployed_model)
+    model_provider, _, model_name = model.partition("/")
+    return (
+        bool(provider)
+        and "*" not in provider
+        and provider == model_provider
+        and "*" in deployed_name
+        and fnmatchcase(model_name, deployed_name)
+    )
+
+
+def _router_groups_serving(model: str, llm_router: Router | None) -> tuple[str, ...]:
+    if llm_router is None:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            deployment["model_name"]
+            for deployment in llm_router.registry().deployments() or ()
+            if _deployment_serves_model(deployment["litellm_params"], model)
+        )
+    )
+
+
+async def _token_can_call_a_group_serving(
+    model: str,
+    llm_router: Router | None,
+    group_allowed: Callable[[str], Awaitable[None]],
+) -> bool:
+    for group in _router_groups_serving(model, llm_router):
+        try:
+            await group_allowed(group)
+        except ProxyException:
+            continue
+        return True
+    return False
+
+
+async def _check_advisor_models_access(
+    request_body: Mapping[str, object],
+    team_object: LiteLLM_TeamTable | None,
+    user_object: LiteLLM_UserTable | None,
+    end_user_object: LiteLLM_EndUserTable | None,
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    if valid_token is None:
+        return
+    token: Final = (
+        valid_token.model_copy(update={"aliases": {}, "team_model_aliases": {}})
+        if valid_token.aliases or valid_token.team_model_aliases
+        else valid_token
+    )
+
+    async def advisor_name_allowed(name: str) -> None:
+        await can_key_call_resolved_model(model=name, llm_model_list=None, valid_token=token, llm_router=llm_router)
+        await can_agent_call_model(
+            model=name,
+            valid_token=token,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if (
+            team_object is None
+            and user_object is not None
+            and not (_is_dashboard_session(token) and personal_key_team_model_access_applies(token))
+        ):
+            await can_user_call_model(
+                model=name,
+                llm_router=llm_router,
+                user_object=user_object,
+                key_model_aliases=None,
+            )
+        if end_user_object is not None and end_user_object.models:
+            can_customer_access_model(
+                model=name, end_user_object=end_user_object, llm_router=llm_router, valid_token=token
+            )
+
+    advisor_models: Final = request_advisor_model_names(request_body)
+    registry: Final = llm_router.registry() if llm_router is not None and advisor_models else None
+    group_names: Final = (
+        registry.names(kind="group_set") | frozenset(registry.aliases()) if registry is not None else frozenset[str]()
+    )
+    wildcard_patterns: Final = tuple(name for name in group_names if "*" in name)
+    for advisor_model in advisor_models:
+        try:
+            await advisor_name_allowed(advisor_model)
+        except ProxyException:
+            if (
+                advisor_model in group_names
+                or any(fnmatchcase(advisor_model, pattern) for pattern in wildcard_patterns)
+                or not await _token_can_call_a_group_serving(advisor_model, llm_router, advisor_name_allowed)
+            ):
+                raise
+
+
 _OPAQUE_CONTROL_ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -1622,6 +1745,19 @@ async def common_checks(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+    if typed_general_settings(general_settings).get("check_advisor_tool_model") is not False:
+        await _check_advisor_models_access(
+            _typed_request_body(request_body),
+            team_object=team_object,
+            user_object=user_object,
+            end_user_object=end_user_object,
+            valid_token=valid_token,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
 
     ## 2.1 If user can call model (if personal key)
     if (
