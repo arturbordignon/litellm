@@ -72,23 +72,23 @@ impl Observer for PythonEvents {
     }
 }
 
-/// The url quaint, and so Prisma, connects with for `url`: libpq's TLS settings moved into the keys quaint
-/// reads, with each CA `sslrootcert` names handed to `resolve_root_cert(path, host, port)` first.
+/// The url quaint, and so Prisma, connects with for `url`: its TLS settings written again in the keys quaint
+/// reads, with the CA file it verifies against handed to `resolve_root_cert(path, host, port)` first.
 #[pyfunction]
 pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyResult<String> {
     let Some(rewrite) = litellm_db_resolve::quaint_url(url) else {
         return Ok(url.to_owned());
     };
-    let sslcerts = rewrite
-        .root_certs
-        .iter()
+    let sslcert = rewrite
+        .root_cert
+        .as_ref()
         .map(|root| {
             resolve_root_cert
                 .call1((&root.path, &root.host, root.port))?
                 .extract::<String>()
         })
-        .collect::<PyResult<Vec<String>>>()?;
-    Ok(rewrite.render(sslcerts))
+        .transpose()?;
+    Ok(rewrite.render(sslcert))
 }
 
 /// The url a libpq client such as psycopg connects with for the url Prisma connects with, asking the server
