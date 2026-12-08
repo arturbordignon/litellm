@@ -440,7 +440,7 @@ def _carry_scan_changes(before: object, after: object, target: object) -> object
                     stack.append((old_item, new_item, current_item, partial(updated_list.__setitem__, idx)))
                 value = updated_list
             else:
-                value = cur_target  # pyright: ignore[reportUnknownVariableType]  # the failed list check leaves cur_target as list[Unknown]
+                value = currents
         else:
             value = cur_target
         assign(value)
