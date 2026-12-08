@@ -407,3 +407,15 @@ def test_reject_server_owned_wif_params_names_each_openai_field(param_name: str)
 def test_reject_server_owned_wif_params_catches_the_array_form_key(param_name: str):
     with pytest.raises(ValueError, match=param_name):
         reject_server_owned_wif_params({f"{param_name}[]": "client-supplied"})
+
+
+def test_a_configured_fallback_target_keeps_the_vertex_credentials_the_operator_wrote() -> None:
+    configured: Final = {
+        "model": "vertex_ai/gemini-2.5-pro",
+        "vertex_credentials": {
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/idp",
+            "credential_source": {"file": "/var/run/secrets/tokens/gcp-token"},
+        },
+    }
+    assert reject_server_owned_wif_params(configured) is None
