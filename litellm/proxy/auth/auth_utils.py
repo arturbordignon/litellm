@@ -2970,8 +2970,18 @@ def get_model_from_request(
     handler_request_data: Final = _MODEL_REQUEST_DATA.validate_python(request_data)
     handler_path_params: Final = read_request_path_params(request) if request is not None else path_params
     handler_model: Final = _handler_selected_model(route, handler_request_data, handler_path_params)
+    url_model: Final = (
+        dispatched_url_model(request, cast(object, request_data.get("model")))  # cast-ok: request_data is a bare dict
+        if request is not None
+        else None
+    )
     if handler_model is not None:
-        return handler_model
+        if url_model is None:
+            return handler_model
+        handler_with_url: Final[list[str]] = []  # mutable-ok: the append helper fills a list
+        _append_model_candidates(handler_with_url, handler_model)
+        _append_model_candidates(handler_with_url, url_model.target)
+        return _format_model_candidates(_dedupe_model_candidates(handler_with_url))
 
     candidates: Final = _extract_model_candidates_from_request(
         request_data=request_data,
@@ -2985,11 +2995,6 @@ def get_model_from_request(
     if model is None:
         model = _model_from_route_path(route)
 
-    url_model: Final = (
-        dispatched_url_model(request, cast(object, request_data.get("model")))  # cast-ok: request_data is a bare dict
-        if request is not None
-        else None
-    )
     if request is not None and url_model is not None:
         with_url_model: Final[list[str]] = []  # mutable-ok: the append helper fills a list
         _append_model_candidates(with_url_model, model)

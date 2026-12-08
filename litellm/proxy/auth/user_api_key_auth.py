@@ -2337,8 +2337,8 @@ async def _core_outcome(
             if outcome.denial is not None:
                 return outcome
             jwt_url_model: Final = dispatched_url_model(request, request_data.get("model"))
-            if jwt_url_model is not None and resolved.model != jwt_url_model.name:
-                url_request: Final = replace(resolved, model=jwt_url_model.name)
+            if jwt_url_model is not None and resolved.model != jwt_url_model.target:
+                url_request: Final = replace(resolved, model=jwt_url_model.target)
                 return await core.drive(RustAuth.authenticate_jwt(url_request, settings), host)
             return outcome
         case _:
